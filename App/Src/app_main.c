@@ -31,10 +31,41 @@ static link_t    g_link;
 static uint32_t  g_last_poll;
 static display_item_t g_disp;
 
+#if BSP_STUB_MOTION
+/* 联调后门：视觉口收到裸命令 "START\n" 等效于一键启动按键。
+ * 在喂给 link 层之前先扫一遍原始字节，命中就抽掉，不影响协议帧。 */
+static void scan_inject_start(const uint8_t *buf, uint16_t n)
+{
+    static char acc[8];
+    static uint16_t fill;
+    for (uint16_t i = 0; i < n; i++) {
+        char c = (char)buf[i];
+        if (c == '\n' || c == '\r') {
+            if (fill == 5 && memcmp(acc, "START", 5) == 0) {
+                bsp_sensor_inject_start();
+                printf("[INJECT] start\r\n");
+            }
+            fill = 0;
+            continue;
+        }
+        if (fill < sizeof(acc)) {
+            acc[fill++] = c;
+        } else {
+            fill = 0;   /* 超长行作废 */
+        }
+    }
+}
+#endif
+
 /* 视觉口：link 通过这个函数指针发数据 */
 static int vision_write(const uint8_t *buf, uint16_t len, void *user)
 {
     (void)user;
+#if BSP_STUB_MOTION
+    /* 联调：把发往视觉口的协议帧镜像到屏幕口，USB-TTL 只接 PC12
+     * 就能看到双向完整对话（正式版不镜像，屏幕口只归淘晶驰屏用）。 */
+    (void)bsp_uart_write(bsp_uart_screen(), buf, len);
+#endif
     return bsp_uart_write(bsp_uart_vision(), buf, len);
 }
 
@@ -165,7 +196,11 @@ static void app_exec(const sm_cmd_t *c)
             if (display_format_line(&g_disp, line, sizeof(line)) > 0) {
                 printf("SHOW %s\r\n", line);
             }
-            /* TODO：按淘晶驰协议写四个控件，写完回调 sm_on_shown() */
+            /* TODO：按淘晶驰协议写四个控件；写完后调 sm_on_shown()。
+             * 联调版先同步回执（printf 本身就是阻塞完成的）。 */
+#if BSP_STUB_MOTION
+            sm_on_shown(&g_sm, bsp_now_ms());
+#endif
         } else {
             printf("SHOW 四项不完整，上屏会扣分\r\n");
         }
@@ -267,6 +302,9 @@ void app_poll(void)
     uint8_t buf[64];
     uint16_t n;
     while ((n = bsp_uart_read(bsp_uart_vision(), buf, sizeof(buf))) > 0) {
+#if BSP_STUB_MOTION
+        scan_inject_start(buf, n);
+#endif
         link_feed(&g_link, buf, n);
     }
 
@@ -287,6 +325,12 @@ void app_poll(void)
         sm_on_motion_done(&g_sm, now);
     }
 
-    /* 5) 屏显完成（当前用固定延时近似，接上淘晶驰回执后改成事件） */
-    /* TODO */
+    /* 5) 入盒确认：投放动作完成且传感器确认全件入盒才算成功。
+     *    （联调版 bsp_sensor_drop_ok() 恒 1；实机版接对射光电。） */
+    if (g_sm.st == SM_VERIFY) {
+        sm_on_verify(&g_sm, bsp_sensor_drop_ok(), now);
+    }
+
+    /* 6) 屏显完成回执：联调版在 ACT_DISPLAY_SHOW 里同步回调 sm_on_shown；
+     *    正式版等淘晶驰屏的应答/回读后改成事件驱动（见 app_exec）。 */
 }

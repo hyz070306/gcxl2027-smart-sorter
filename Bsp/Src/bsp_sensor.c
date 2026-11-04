@@ -11,14 +11,24 @@
 #if BSP_STUB_MOTION
 /* ---------- 串口联调版：无 ADC/传感器硬件，读安全值 ---------- */
 
-void bsp_sensor_init(void) {}
+static volatile uint8_t s_inject_start;   /* 串口注入的一键启动 */
+
+void bsp_sensor_init(void) { s_inject_start = 0; }
 uint8_t bsp_sensor_limit_home(void) { return 1; }   /* 装作已回零 */
 uint8_t bsp_sensor_limit_end(void)  { return 0; }
 uint8_t bsp_sensor_grip_ok(void)    { return 1; }   /* 装作夹住了 */
 uint8_t bsp_sensor_drop_ok(void)    { return 1; }   /* 装作入盒了 */
-uint8_t bsp_sensor_start_pressed(void) { return 0; }/* 联调时用串口发 BEGIN，不读按键 */
+uint8_t bsp_sensor_start_pressed(void)             /* 联调：由串口 START 触发 */
+{
+    if (s_inject_start) {
+        s_inject_start = 0;
+        return 1;
+    }
+    return 0;
+}
 uint16_t bsp_sensor_batt_mv(void)   { return 12000; }/* 装作电压正常 */
 uint8_t bsp_sensor_batt_ok(void)    { return 1; }
+void bsp_sensor_inject_start(void)  { s_inject_start = 1; }
 
 #else /* ---------- 完整版 ---------- */
 #include "stm32f4xx_hal.h"

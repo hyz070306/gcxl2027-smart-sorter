@@ -21,4 +21,8 @@ uint8_t  bsp_sensor_drop_ok(void);         /* 入盒确认 */
 uint16_t bsp_sensor_batt_mv(void);         /* 电池电压（mV），已按分压比还原 */
 uint8_t  bsp_sensor_batt_ok(void);         /* 高于 BATT_MIN_MV 返回 1 */
 
+/* 联调后门（BSP_STUB_MOTION=1 时有效）：视觉口收到 "START\n" 时置位，
+ * 等效于按下一键启动键。完整版编译时此函数仍在，但没人调用。 */
+void bsp_sensor_inject_start(void);
+
 #endif /* BSP_SENSOR_H */
