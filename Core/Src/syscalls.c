@@ -30,6 +30,10 @@
 #include <sys/time.h>
 #include <sys/times.h>
 
+/* USER CODE BEGIN includes */
+#include "bsp_uart.h"
+/* USER CODE END includes */
+
 
 /* Variables */
 extern int __io_putchar(int ch) __attribute__((weak));
@@ -80,13 +84,12 @@ __attribute__((weak)) int _read(int file, char *ptr, int len)
 __attribute__((weak)) int _write(int file, char *ptr, int len)
 {
   (void)file;
-  int DataIdx;
+  /* USER CODE BEGIN _write */
+  /* printf 重定向到屏幕口（USART3），用 USB-TTL 接 PB10/PB11 看日志 */
+  return (bsp_uart_write(bsp_uart_screen(), (const uint8_t *)ptr, (uint16_t)len) == 0) ? len : -1;
+  /* USER CODE END _write */
+  /* 兜底，避免部分工具链警告缺 return */
 
-  for (DataIdx = 0; DataIdx < len; DataIdx++)
-  {
-    __io_putchar(*ptr++);
-  }
-  return len;
 }
 
 int _close(int file)
