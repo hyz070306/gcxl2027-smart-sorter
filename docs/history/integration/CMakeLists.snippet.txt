@@ -1,0 +1,36 @@
+# 粘贴到工程根目录 CMakeLists.txt
+# 位置 1：找到 "# Add sources to executable" 下面的 target_sources(...)，把下面 13 行填进去
+
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/app_main.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/state_machine.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/box_map.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/display_model.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/protocol.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Src/link.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_time.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_uart.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_motor.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_stepper.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_servo.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_sensor.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_light.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_motion.c
+)
+
+# 位置 2：找到 "# Add user defined include paths" 下面的 target_include_directories(...)，填进去
+
+target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/App/Inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Inc
+)
+
+# 位置 3（可选，推荐）：打开告警，早点发现问题
+
+target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE -Wall -Wextra)
+
+# 说明：
+# - 不要写 -Werror，CubeMX 生成的部分代码在 -Werror 下可能有告警。
+# - 如果只想先跑通，可以先只加 App + Comm（不含 Bsp），把 app_main.c 也去掉，
+#   单独验证协议与状态机；那部分在主机上已经测过了。

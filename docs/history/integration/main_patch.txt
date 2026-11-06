@@ -1,0 +1,37 @@
+粘贴到 Core/Src/main.c 的三个 USER CODE 区（CubeMX 重新生成不会覆盖这些区）
+
+--------------------------------------------------------------------
+1) 在 /* USER CODE BEGIN Includes */ 与 /* USER CODE END Includes */ 之间：
+
+#include "app_main.h"
+
+--------------------------------------------------------------------
+2) 在 /* USER CODE BEGIN 2 */ 与 /* USER CODE END 2 */ 之间：
+
+  app_init();
+
+--------------------------------------------------------------------
+3) 在 while (1) 里，/* USER CODE BEGIN 3 */ 与 /* USER CODE END 3 */ 之间：
+
+    app_poll();
+
+--------------------------------------------------------------------
+改完这段大概长这样（节选）：
+
+  /* USER CODE BEGIN 2 */
+  app_init();
+  /* USER CODE END 2 */
+
+  while (1)
+  {
+    /* USER CODE END WHILE */
+    /* USER CODE BEGIN 3 */
+    app_poll();
+  }
+  /* USER CODE END 3 */
+
+--------------------------------------------------------------------
+注意：
+- app_poll() 内部自己按 5 ms 节拍调度，所以主循环里**不要**再加 HAL_Delay()。
+- 如果 Error_Handler() 被调用，说明 HAL 初始化失败，先查时钟和供电。
+- 上电顺序：HAL_Init → SystemClock_Config → MX_xxx_Init → app_init → 主循环。
