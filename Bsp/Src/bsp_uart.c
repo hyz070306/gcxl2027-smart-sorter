@@ -16,6 +16,7 @@ struct bsp_uart_s {
     volatile uint16_t head;      /* 写指针（中断里改） */
     volatile uint16_t tail;      /* 读指针（主循环里改） */
     uint8_t  byte;               /* 单字节接收缓冲 */
+    volatile uint32_t err_cnt;   /* 硬件错误次数（ORE/FE/NE 等），联调观测用 */
 };
 
 extern UART_HandleTypeDef huart6;
@@ -78,4 +79,25 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         uart_push(&s_screen, s_screen.byte);
         (void)HAL_UART_Receive_IT(s_screen.h, &s_screen.byte, 1);
     }
+}
+
+/* HAL 的弱函数：ORE/FE/NE 等硬件错误时 HAL 会停掉 RX（RxState 回 READY）。
+ * 没有这个回调的话，一次插拔毛刺就让这路串口永久失聪（P0-3）。
+ * 这里清标志、立即重启接收，并计数供联调观测。 */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if (huart == s_vision.h) {
+        s_vision.err_cnt++;
+        (void)HAL_UART_AbortReceive(s_vision.h);
+        (void)HAL_UART_Receive_IT(s_vision.h, &s_vision.byte, 1);
+    } else if (huart == s_screen.h) {
+        s_screen.err_cnt++;
+        (void)HAL_UART_AbortReceive(s_screen.h);
+        (void)HAL_UART_Receive_IT(s_screen.h, &s_screen.byte, 1);
+    }
+}
+
+uint32_t bsp_uart_err_count(bsp_uart_t *u)
+{
+    return (u != NULL) ? u->err_cnt : 0u;
 }

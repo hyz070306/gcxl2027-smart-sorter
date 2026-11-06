@@ -18,5 +18,6 @@ bsp_uart_t  *bsp_uart_screen(void);   /* UART5 */
 
 int          bsp_uart_write(bsp_uart_t *u, const uint8_t *buf, uint16_t len);
 uint16_t     bsp_uart_read(bsp_uart_t *u, uint8_t *buf, uint16_t cap);
+uint32_t     bsp_uart_err_count(bsp_uart_t *u);   /* 硬件错误累计（ORE/FE/NE），联调观测用 */
 
 #endif /* BSP_UART_H */

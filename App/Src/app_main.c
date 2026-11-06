@@ -43,7 +43,9 @@ static void scan_inject_start(const uint8_t *buf, uint16_t n)
         if (c == '\n' || c == '\r') {
             if (fill == 5 && memcmp(acc, "START", 5) == 0) {
                 bsp_sensor_inject_start();
+#if BSP_BENCH_MIRROR
                 printf("[INJECT] start\r\n");
+#endif
             }
             fill = 0;
             continue;
@@ -61,9 +63,9 @@ static void scan_inject_start(const uint8_t *buf, uint16_t n)
 static int vision_write(const uint8_t *buf, uint16_t len, void *user)
 {
     (void)user;
-#if BSP_STUB_MOTION
-    /* 联调：把发往视觉口的协议帧镜像到屏幕口，USB-TTL 只接 PC12
-     * 就能看到双向完整对话（正式版不镜像，屏幕口只归淘晶驰屏用）。 */
+#if BSP_BENCH_MIRROR
+    /* 台架：把发往视觉口的协议帧镜像到屏口，USB-TTL 只接 PC12
+     * 就能看到双向完整对话。接真屏前必须把 BSP_BENCH_MIRROR 置 0。 */
     (void)bsp_uart_write(bsp_uart_screen(), buf, len);
 #endif
     return bsp_uart_write(bsp_uart_vision(), buf, len);
@@ -128,7 +130,7 @@ static void app_exec(const sm_cmd_t *c)
         char job[8], oid[8], tmo[8];
         snprintf(job, sizeof(job), "%u", (unsigned)c->job);
         snprintf(oid, sizeof(oid), "%u", (unsigned)c->oid);
-        snprintf(tmo, sizeof(tmo), "%u", (unsigned)T_SCAN_MS);
+        snprintf(tmo, sizeof(tmo), "%u", (unsigned)T_SCAN_TIMEOUT_MS);   /* 线上字段=2500，不再误发内部时限 */
         const char *f[] = { job, oid, tmo };
         (void)link_send(&g_link, 'C', "SCAN", f, 3);
         break;
@@ -191,18 +193,23 @@ static void app_exec(const sm_cmd_t *c)
         din.image_id = g_sm.image_id;
         memcpy(din.name_hex, g_sm.name_hex, sizeof(din.name_hex));
 
-        if (display_model_fill(&g_disp, &din, c->oid)) {
+        /* 序号用成功总数（跳过的 oid 不占序号，避免屏上跳号被扣分） */
+        if (display_model_fill(&g_disp, &din, din.total)) {
+#if BSP_BENCH_MIRROR
             char line[96];
             if (display_format_line(&g_disp, line, sizeof(line)) > 0) {
                 printf("SHOW %s\r\n", line);
             }
+#endif
             /* TODO：按淘晶驰协议写四个控件；写完后调 sm_on_shown()。
              * 联调版先同步回执（printf 本身就是阻塞完成的）。 */
 #if BSP_STUB_MOTION
             sm_on_shown(&g_sm, bsp_now_ms());
 #endif
         } else {
+#if BSP_BENCH_MIRROR
             printf("SHOW 四项不完整，上屏会扣分\r\n");
+#endif
         }
         break;
     }
@@ -286,8 +293,12 @@ void app_init(void)
 
     /* 协议自检：不通过就不要进比赛流程 */
     int rc = proto_selftest();
+#if BSP_BENCH_MIRROR
     printf("SmartSorter %s  proto selftest = %s (%d)\r\n",
            APP_VERSION, (rc == 0) ? "PASS" : "FAIL", rc);
+#else
+    (void)rc;   /* 真屏模式下 UART5 不能再打印；自检结果留给调试器观察 */
+#endif
 
     g_last_poll = bsp_now_ms();
 }
@@ -333,4 +344,21 @@ void app_poll(void)
 
     /* 6) 屏显完成回执：联调版在 ACT_DISPLAY_SHOW 里同步回调 sm_on_shown；
      *    正式版等淘晶驰屏的应答/回读后改成事件驱动（见 app_exec）。 */
+
+    /* 7) 串口硬件错误观测（P0-3 配套）：ORE/FE/NE 计数有变化就打一行。
+     *    平时静默，拔插线/毛刺时立刻在日志上看到，台架排障用。
+     *    只在 BSP_BENCH_MIRROR=1（UART5 当调试口）时编译，接真屏时不会污染指令流。 */
+#if BSP_BENCH_MIRROR
+    {
+        static uint32_t s_last_err[2];
+        uint32_t ev = bsp_uart_err_count(bsp_uart_vision());
+        uint32_t es = bsp_uart_err_count(bsp_uart_screen());
+        if (ev != s_last_err[0] || es != s_last_err[1]) {
+            printf("[UART-ERR] vision=%lu screen=%lu\r\n",
+                   (unsigned long)ev, (unsigned long)es);
+            s_last_err[0] = ev;
+            s_last_err[1] = es;
+        }
+    }
+#endif
 }

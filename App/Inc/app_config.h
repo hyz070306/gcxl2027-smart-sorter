@@ -21,6 +21,15 @@
 #define BSP_STUB_MOTION      1
 #endif
 
+/* ---------- 台架观测开关（与 BSP_STUB_MOTION 解耦）----------
+ * 1 = UART5（屏口）临时当调试口：视觉帧镜像到屏口，应用层 printf 也走 UART5。
+ *     单根 USB-TTL 接 PC12 就能看到双向对话。
+ * 0 = UART5 归真屏：不镜像、不打印，避免 printf 文本进淘晶驰指令缓冲。
+ * 默认跟随 BSP_STUB_MOTION；接真屏前必须显式置 0（见 05 文档 Phase 2）。 */
+#ifndef BSP_BENCH_MIRROR
+#define BSP_BENCH_MIRROR     BSP_STUB_MOTION
+#endif
+
 /* ---------- 赛规相关 ---------- */
 #define BOX_COUNT            6           /* 储物盒数量（赛规固定 6 个） */
 #define BOX_CAPACITY         4           /* 每盒最多 4 件（赛规"不超过 4 个"） */
@@ -36,7 +45,10 @@
 /* ---------- 各状态超时 ---------- */
 #define T_BOOT_MS            500u        /* 上电自检 */
 #define T_HOME_MS            6000u       /* 回零 */
-#define T_SCAN_MS            100u        /* 发 SCAN 的时限（理论上一拍完成） */
+#define T_SCAN_SEND_MS       100u        /* 发 SCAN 命令本身的时限（内部时序，不上线）。
+                                          * 当前 SM_SCAN 一拍即发、未引用此宏，保留作文档；
+                                          * 将来做发送异步化时启用。 */
+#define T_SCAN_TIMEOUT_MS    2500u       /* SCAN 帧的 timeout_ms 字段（视觉采样上限，见 SORT2 文档） */
 #define T_RESULT_MS          4000u       /* 等 RESULT2（视觉侧建议 3.5 s 起） */
 #define T_VIEW_MS            5000u       /* 等复检 RESULT2 */
 #define T_ACTION_MS          4000u       /* 单次机构动作（抓/投） */
@@ -54,7 +66,7 @@
 /* ---------- 通信 ---------- */
 #define PROTO_LINE_MAX       256
 #define PROTO_FIELD_MAX      12          /* RESULT2 有 9 个字段，留余量 */
-#define PROTO_FIELD_LEN      24
+#define PROTO_FIELD_LEN      48          /* 5 汉字 + 1 ASCII = 16 字节 = 32 hex，留余量；曾是 24，导致 DISPLAY2 名称截断(P0-1) */
 #define PROTO_RING_SIZE      512         /* 接收环形缓存 */
 #define LINK_DEDUP_WINDOW    64          /* 去重窗口（视觉侧缓存 64 条） */
 

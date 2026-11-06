@@ -158,13 +158,21 @@ int proto_build(char *out, uint32_t cap, char src, uint16_t seq,
 
 int proto_selftest(void)
 {
+    /* 三个大缓冲移到静态区：本函数只在 app_init() 调用一次、非重入。
+     * 放栈上时 ARM -fstack-usage 实测帧 1384 B > _Min_Stack_Size(0x400)，
+     * 启动即越界（会先压进 0x200 的 heap 预留区，靠布局运气不炸）。
+     * 注意：example/bad/disp 必须保持局部——proto_parse() 会就地改写它们，
+     * 改成 static 会让第二次调用解析到被截断的字符串。 */
+    static proto_frame_t fr;
+    static char buf[PROTO_LINE_MAX];
+    static char buf2[PROTO_LINE_MAX];
+
     /* 1) CRC 标准向量 */
     const char *vec = "123456789";
     if (proto_crc16((const uint8_t *)vec, 9) != 0x29B1u) return 1;
 
     /* 2) 接口文档里的示例报文必须能原样解析出来 */
     char example[] = "@V1,M,000B,RESULT2,1,1,OK,1,A,100,200,-300,950*9851";
-    proto_frame_t fr;
     if (proto_parse(example, &fr) != PROTO_OK)                  return 2;
     if (fr.id != MSG_RESULT2)                                  return 3;
     if (fr.seq != 0x000B)                                      return 4;
@@ -177,7 +185,6 @@ int proto_selftest(void)
 
     /* 4) 组帧 -> 拆帧 往返一致 */
     const char *flds[] = {"1", "2", "OK", "3", "C", "120", "45", "0", "880"};
-    char buf[PROTO_LINE_MAX];
     int len = proto_build(buf, sizeof(buf), 'C', 0x0102, "RESULT2", flds, 9);
     if (len <= 0)                                              return 8;
     if (proto_parse(buf, &fr) != PROTO_OK)                     return 9;
@@ -185,8 +192,6 @@ int proto_selftest(void)
     if (strcmp(fr.f[3], "3") != 0 || strcmp(fr.f[8], "880") != 0) return 11;
 
     /* 5) 电控侧命令必须与视觉文档逐字节一致（含 CRC） */
-    char buf2[PROTO_LINE_MAX];
-
     const char *bg[] = {"1"};
     if (proto_build(buf2, sizeof(buf2), 'C', 0x0001, "BEGIN", bg, 1) <= 0) return 12;
     if (strcmp(buf2, "@V1,C,0001,BEGIN,1*C831\r\n") != 0)      return 13;

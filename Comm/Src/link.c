@@ -33,7 +33,11 @@ void link_init(link_t *lk, const link_io_t *io, link_on_frame_fn cb, void *user)
 /* 处理一整行 */
 static void link_handle_line(link_t *lk, char *line)
 {
-    proto_frame_t fr;
+    /* proto_frame_t 实测 600 B（12×48 + 头），放栈上会把 link_handle_line
+     * 的峰值推到 ~1 KB，压死 1 KB 栈（_Min_Stack_Size=0x400）。
+     * 本函数只在主循环 link_feed() 里单线程调用，static 安全；
+     * 代价是 600 B RAM，换来不必改 .ld 的栈。 */
+    static proto_frame_t fr;
     proto_status_t st = proto_parse(line, &fr);
 
     if (st != PROTO_OK) {
