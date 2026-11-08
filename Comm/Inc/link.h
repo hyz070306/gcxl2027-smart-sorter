@@ -14,13 +14,11 @@
 #define LINK_H
 
 #include <stdint.h>
-#include "app_config.h"
+#include "protocol_config.h"
 #include "protocol.h"
+#include "comm_io.h"
 
-typedef struct {
-    int (*write)(const uint8_t *buf, uint16_t len, void *user);
-    void *user;
-} link_io_t;
+typedef comm_io_t link_io_t; /* Compatibility alias for existing App/tests. */
 
 typedef void (*link_on_frame_fn)(const proto_frame_t *fr, void *user);
 

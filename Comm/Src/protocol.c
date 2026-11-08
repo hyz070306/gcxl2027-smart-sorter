@@ -108,15 +108,19 @@ proto_status_t proto_parse(char *line, proto_frame_t *out)
         }
     }
     if (ntok < 4) return PROTO_ERR_FORMAT;
+    if (save != NULL) return PROTO_ERR_OVERFLOW;
 
     /* V1 / SRC / SEQ / TYPE */
     if (strcmp(tok[0], "V1") != 0) return PROTO_ERR_FORMAT;
 
-    if (tok[1][0] != 'C' && tok[1][0] != 'M') return PROTO_ERR_FORMAT;
+    if (strlen(tok[1]) != 1u || (tok[1][0] != 'C' && tok[1][0] != 'M'))
+        return PROTO_ERR_FORMAT;
     out->src = tok[1][0];
 
-    if (hex4(tok[2], &out->seq) != 0) return PROTO_ERR_FORMAT;
+    if (strlen(tok[2]) != 4u || hex4(tok[2], &out->seq) != 0)
+        return PROTO_ERR_FORMAT;
 
+    if (strlen(tok[3]) >= sizeof(out->type)) return PROTO_ERR_OVERFLOW;
     strncpy(out->type, tok[3], sizeof(out->type) - 1);
     out->id = proto_msg_id(out->type);
     if (out->id == MSG_UNKNOWN) return PROTO_ERR_TYPE;
@@ -124,6 +128,7 @@ proto_status_t proto_parse(char *line, proto_frame_t *out)
     for (uint8_t i = 4; i < ntok; i++) {
         uint8_t fi = (uint8_t)(i - 4);
         if (fi >= PROTO_FIELD_MAX) return PROTO_ERR_OVERFLOW;
+        if (strlen(tok[i]) >= PROTO_FIELD_LEN) return PROTO_ERR_OVERFLOW;
         strncpy(out->f[fi], tok[i], PROTO_FIELD_LEN - 1);
         out->nf++;
     }

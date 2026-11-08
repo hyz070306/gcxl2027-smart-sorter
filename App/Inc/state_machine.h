@@ -5,7 +5,7 @@
  * 设计原则（对应赛规）：
  *  1. 严格串行：一件没显示完不动下一件；
  *  2. 每个状态都有硬超时，任何时刻都不能出现 15 s 无动作；
- *  3. 箱位是运行时映射（见 box_map），不是写死 6 类绑 6 盒；
+ *  3. 视觉决定箱号，box_map只登记和校验，不独立分配；
  *  4. 混装 0 分 → 宁可不抓，也不猜盒。
  *
  * 上电流程：BOOT → HOME → READY（待机）
@@ -47,7 +47,7 @@ typedef enum {
     ACT_MOTION_HOME,
     ACT_MOTION_PICK,     /* 去托盘抓取，坐标见 cmd.x10/y10/yaw10 */
     ACT_MOTION_PLACE,    /* 去 cmd.box 号盒投放 */
-    ACT_MOTION_SAFE,     /* 抬升 + 回安全位（超时自救） */
+    ACT_MOTION_SAFE,     /* 中止动作并保持夹持；安全回撤待机械实测 */
     ACT_DISPLAY_SHOW     /* 刷屏四项 */
 } sm_action_t;
 
@@ -62,12 +62,13 @@ typedef struct {
     uint16_t    conf;        /* 0..1000 */
     uint16_t    total;       /* 成功总数 */
     uint8_t     image_id;
-    char        name_hex[48];
+    char        name_hex[PROTO_FIELD_LEN];
     uint8_t     reason;      /* ACT_MOTION_SAFE 时携带故障码 */
 } sm_cmd_t;
 
 /* 外部喂进来的数据（RESULT2 / DISPLAY2） */
 typedef struct {
+    uint16_t job, oid;       /* 必须来自原始事件，不能用当前任务补填 */
     uint8_t  ok;             /* RESULT2: status == OK */
     uint8_t  need_view;      /* RESULT2: status == NEED_VIEW */
     uint8_t  no_object;      /* RESULT2: NO_OBJECT / 托盘已空 */
@@ -76,7 +77,7 @@ typedef struct {
     uint16_t conf;
     uint16_t total;          /* DISPLAY2 */
     uint8_t  image_id;
-    char     name_hex[48];
+    char     name_hex[PROTO_FIELD_LEN];
 } sm_input_t;
 
 typedef struct {
@@ -87,7 +88,9 @@ typedef struct {
 
     uint16_t   job;
     uint16_t   oid;
-    uint8_t    success;        /* 已成功总数（屏显"分拣成功总数量"） */
+    uint8_t    success;        /* 入盒且完成显示流程的件数，NEXT时增加 */
+    uint8_t    placed;         /* 已确认入盒件数，VERIFY时增加；显示失败不撤销 */
+    uint32_t   rejected_events; /* 身份/阶段不符或字段错误的事件数 */
     uint8_t    skipped;        /* 已跳过的件数（无盒/识别失败） */
     uint8_t    retry_scan;
     uint8_t    retry_verify;
@@ -96,6 +99,8 @@ typedef struct {
     uint8_t    begin_sent;
     uint8_t    act_sent;       /* 当前状态的动作是否已发出 */
     uint8_t    item_ok;        /* 本件是否成功入盒 */
+    uint8_t    counted;        /* 当前job/oid已确认入盒并提交，仅new_item清零 */
+    boxmap_result_t box_error; /* SM_ERR_BOX的具体原因，供日志/调试查询 */
 
     /* 本件视觉结果 */
     uint8_t    box;
@@ -109,7 +114,7 @@ typedef struct {
     /* 屏显数据（来自 DISPLAY2） */
     uint8_t    image_id;
     uint16_t   display_total;
-    char       name_hex[48];
+    char       name_hex[PROTO_FIELD_LEN];
 
     uint8_t    err;            /* 最近一次故障码 */
 } sm_t;
@@ -119,9 +124,12 @@ void      sm_start(sm_t *sm, uint32_t now_ms);          /* 一键启动（READY 
 sm_cmd_t  sm_tick(sm_t *sm, uint32_t now_ms);           /* 主循环 5 ms 调用 */
 void      sm_on_result2(sm_t *sm, const sm_input_t *in, uint32_t now_ms);
 void      sm_on_display2(sm_t *sm, const sm_input_t *in, uint32_t now_ms);
-void      sm_on_motion_done(sm_t *sm, uint32_t now_ms);
-void      sm_on_verify(sm_t *sm, uint8_t in_box_ok, uint32_t now_ms);
-void      sm_on_shown(sm_t *sm, uint32_t now_ms);
+/* 异步反馈必须携带动作开始时保存的job/oid；motion另核对启动阶段。 */
+void      sm_on_motion_done(sm_t *sm, uint16_t job, uint16_t oid,
+                           sm_state_t phase, uint32_t now_ms);
+void      sm_on_verify(sm_t *sm, uint16_t job, uint16_t oid,
+                      uint8_t in_box_ok, uint32_t now_ms);
+void      sm_on_shown(sm_t *sm, uint16_t job, uint16_t oid, uint32_t now_ms);
 void      sm_on_error(sm_t *sm, uint8_t reason, uint32_t now_ms);
 
 const char *sm_state_name(sm_state_t st);
@@ -137,6 +145,7 @@ const char *sm_state_name(sm_state_t st);
 #define SM_ERR_SHOW        7u   /* 屏显未完成 */
 #define SM_ERR_VIEW        8u   /* 复检失败 */
 #define SM_ERR_BATT        9u   /* 电池低压 */
+#define SM_ERR_BOX        10u   /* 具体原因在sm->box_error；不自动找替代盒 */
 #define SM_ERR_IDLE       90u   /* 看门狗：长时间无动作 */
 #define SM_ERR_ITEM       91u   /* 单件预算超限 */
 

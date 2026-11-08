@@ -44,5 +44,6 @@ int test_sm(void);
 int test_link(void);
 int test_display(void);
 int test_integration(void);
+int test_vision_client(void);
 
 #endif /* TEST_UTIL_H */

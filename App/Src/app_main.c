@@ -30,6 +30,23 @@ static sm_t      g_sm;
 static link_t    g_link;
 static uint32_t  g_last_poll;
 static display_item_t g_disp;
+/* Capture identity when the action starts, never when a late level is read. */
+static struct {
+    uint16_t job, oid;
+    sm_state_t phase;
+    uint8_t pending;
+} g_motion;
+static struct {
+    uint16_t job, oid;
+    uint8_t pending, saw_low, triggered;
+} g_drop;
+static uint16_t g_request_seq;
+
+static void motion_context(const sm_cmd_t *c, sm_state_t phase)
+{
+    g_motion.job = c->job; g_motion.oid = c->oid;
+    g_motion.phase = phase; g_motion.pending = 1;
+}
 
 #if BSP_STUB_MOTION
 /* 联调后门：视觉口收到裸命令 "START\n" 等效于一键启动按键。
@@ -106,7 +123,7 @@ static int field_i16(const proto_frame_t *fr, uint8_t idx, int16_t *out)
     while (*p) {
         if (*p < '0' || *p > '9') return -1;
         v = v * 10 + (*p - '0');
-        if (v > 32767) return -1;
+        if (v > (neg ? 32768 : 32767)) return -1;
         p++;
     }
     *out = (int16_t)(neg ? -v : v);
@@ -123,7 +140,7 @@ static void app_exec(const sm_cmd_t *c)
         char job[8];
         snprintf(job, sizeof(job), "%u", (unsigned)c->job);
         const char *f[] = { job };
-        (void)link_send(&g_link, 'C', "BEGIN", f, 1);
+        g_request_seq = link_send(&g_link, 'C', "BEGIN", f, 1);
         break;
     }
     case ACT_SEND_SCAN: {
@@ -132,7 +149,7 @@ static void app_exec(const sm_cmd_t *c)
         snprintf(oid, sizeof(oid), "%u", (unsigned)c->oid);
         snprintf(tmo, sizeof(tmo), "%u", (unsigned)T_SCAN_TIMEOUT_MS);   /* 线上字段=2500，不再误发内部时限 */
         const char *f[] = { job, oid, tmo };
-        (void)link_send(&g_link, 'C', "SCAN", f, 3);
+        g_request_seq = link_send(&g_link, 'C', "SCAN", f, 3);
         break;
     }
     case ACT_SEND_VIEW: {
@@ -140,7 +157,7 @@ static void app_exec(const sm_cmd_t *c)
         snprintf(job, sizeof(job), "%u", (unsigned)c->job);
         snprintf(oid, sizeof(oid), "%u", (unsigned)c->oid);
         const char *f[] = { job, oid };
-        (void)link_send(&g_link, 'C', "VIEW", f, 2);
+        g_request_seq = link_send(&g_link, 'C', "VIEW", f, 2);
         break;
     }
     case ACT_SEND_DONE_OK:
@@ -150,7 +167,7 @@ static void app_exec(const sm_cmd_t *c)
         snprintf(oid, sizeof(oid), "%u", (unsigned)c->oid);
         snprintf(box, sizeof(box), "%u", (unsigned)c->box);
         const char *f[] = { job, oid, box, (c->act == ACT_SEND_DONE_OK) ? "OK" : "FAIL" };
-        (void)link_send(&g_link, 'C', "DONE", f, 4);
+        g_request_seq = link_send(&g_link, 'C', "DONE", f, 4);
         break;
     }
     case ACT_SEND_SHOWN: {
@@ -163,21 +180,32 @@ static void app_exec(const sm_cmd_t *c)
     }
 
     case ACT_MOTION_HOME:
+        motion_context(c, SM_HOME);
         bsp_servo_set(1, 1500);
         bsp_servo_set(2, 1500);
         bsp_motion_home();          /* 见 bsp_motor/stepper：回原点 + 清零计数 */
         break;
 
     case ACT_MOTION_PICK:
+        motion_context(c, SM_PICK);
         bsp_motion_goto(c->x10, c->y10);   /* 开环走位（mm 已在 bsp 内换算） */
         bsp_light_on();
         break;
 
     case ACT_MOTION_PLACE:
+        motion_context(c, SM_PLACE);
+        g_drop.job = c->job; g_drop.oid = c->oid;
+        g_drop.pending = 1;
+        g_drop.saw_low = (uint8_t)!bsp_sensor_drop_ok();
+        g_drop.triggered = 0;
         bsp_motion_drop_to_box(c->box);
         break;
 
     case ACT_MOTION_SAFE:
+        g_motion.pending = g_drop.pending = 0;
+        /* Cancel the motion scheduler too: otherwise a pending MV_DROP can
+         * open the claw on a later tick after the motors have been stopped. */
+        bsp_motion_abort();
         bsp_motor_stop(1);
         bsp_motor_stop(2);
         bsp_stepper_stop();
@@ -204,7 +232,7 @@ static void app_exec(const sm_cmd_t *c)
             /* TODO：按淘晶驰协议写四个控件；写完后调 sm_on_shown()。
              * 联调版先同步回执（printf 本身就是阻塞完成的）。 */
 #if BSP_STUB_MOTION
-            sm_on_shown(&g_sm, bsp_now_ms());
+            sm_on_shown(&g_sm, c->job, c->oid, bsp_now_ms());
 #endif
         } else {
 #if BSP_BENCH_MIRROR
@@ -226,43 +254,75 @@ static void app_on_frame(const proto_frame_t *fr, void *user)
 {
     (void)user;
     uint32_t now = bsp_now_ms();
+    sm_state_t before = g_sm.st;
     sm_input_t in;
 
     memset(&in, 0, sizeof(in));
+
+    if (fr->id == MSG_RESULT2 || fr->id == MSG_DISPLAY2) {
+        if (field_u16(fr, 0, &in.job) || field_u16(fr, 1, &in.oid) ||
+            in.job == 0 || in.oid == 0) {
+            g_sm.rejected_events++; return;
+        }
+        if (in.job != g_sm.job || in.oid != g_sm.oid) {
+            g_sm.rejected_events++; return;
+        }
+    }
 
     switch (fr->id) {
 
     case MSG_RESULT2:
         /* RESULT2,job,oid,status,box,mark,x10,y10,yaw10,confidence */
-        if (fr->nf < 9) return;
+        if (fr->nf != 9) { g_sm.rejected_events++; return; }
         in.ok        = (uint8_t)(strcmp(fr->f[2], "OK") == 0);
         in.need_view = (uint8_t)(strcmp(fr->f[2], "NEED_VIEW") == 0);
         in.no_object = (uint8_t)(strcmp(fr->f[2], "NO_OBJECT") == 0);
+        if (!in.ok && !in.need_view && !in.no_object &&
+            strcmp(fr->f[2], "LOW_CONF") && strcmp(fr->f[2], "CONFLICT") &&
+            strcmp(fr->f[2], "BOX_FULL") && strcmp(fr->f[2], "UNCALIBRATED") &&
+            strcmp(fr->f[2], "OUT_OF_RANGE")) {
+            g_sm.rejected_events++; return;
+        }
 
         uint16_t u16 = 0;
-        (void)field_u16(fr, 3, &u16);          /* box（视觉固定映射，仅作参考） */
+        if (field_u16(fr, 3, &u16) || u16 > 255 ||
+            field_i16(fr, 5, &in.x10) || field_i16(fr, 6, &in.y10) ||
+            field_i16(fr, 7, &in.yaw10) || field_u16(fr, 8, &in.conf) ||
+            in.conf > 1000 || strlen(fr->f[4]) != 1) {
+            g_sm.rejected_events++; return;
+        }
         in.box  = (uint8_t)u16;
         in.mark = (uint8_t)fr->f[4][0];
-        (void)field_i16(fr, 5, &in.x10);
-        (void)field_i16(fr, 6, &in.y10);
-        (void)field_i16(fr, 7, &in.yaw10);
-        (void)field_u16(fr, 8, &in.conf);
         sm_on_result2(&g_sm, &in, now);
+        if ((before == SM_WAIT_RESULT || before == SM_WAIT_VIEW) &&
+            g_sm.st != before) g_request_seq = 0;
         break;
 
     case MSG_DISPLAY2:
         /* DISPLAY2,job,oid,box,image_id,total,name_utf8_hex */
-        if (fr->nf < 6) return;
-        uint16_t u16d = 0;
-        (void)field_u16(fr, 3, &u16d); in.image_id = (uint8_t)u16d;
-        (void)field_u16(fr, 4, &in.total);
-        strncpy(in.name_hex, fr->f[5], sizeof(in.name_hex) - 1);
+        if (fr->nf != 6) { g_sm.rejected_events++; return; }
+        uint16_t u16d = 0, box = 0;
+        if (field_u16(fr, 2, &box) || box > 255 ||
+            field_u16(fr, 3, &u16d) || u16d > 255 ||
+            field_u16(fr, 4, &in.total)) {
+            g_sm.rejected_events++; return;
+        }
+        in.box = (uint8_t)box; in.image_id = (uint8_t)u16d;
+        memcpy(in.name_hex, fr->f[5], sizeof(in.name_hex));
         sm_on_display2(&g_sm, &in, now);
+        if (before == SM_DISPLAY && g_sm.st != before) g_request_seq = 0;
         break;
 
     case MSG_ERROR:
         /* ERROR,seq,reason —— 具体原因码由双方约定，这里统一进故障 */
-        sm_on_error(&g_sm, SM_ERR_VIEW, now);
+        {
+            uint16_t echo;
+            if (fr->nf != 2 || field_u16(fr, 0, &echo) ||
+                !g_request_seq || echo != g_request_seq) {
+                g_sm.rejected_events++; return;
+            }
+            sm_on_error(&g_sm, SM_ERR_VIEW, now);
+        }
         break;
 
     case MSG_HELLO:
@@ -290,6 +350,10 @@ void app_init(void)
 
     link_init(&g_link, &g_vision_io, app_on_frame, NULL);
     sm_init(&g_sm);
+    memset(&g_motion, 0, sizeof(g_motion));
+    memset(&g_drop, 0, sizeof(g_drop));
+    g_request_seq = 0;
+    display_model_init(&g_disp);
 
     /* 协议自检：不通过就不要进比赛流程 */
     int rc = proto_selftest();
@@ -332,14 +396,29 @@ void app_poll(void)
 
     /* 4) 推进机构时序，完成后通知状态机 */
     bsp_motion_tick(now);
-    if (bsp_motion_done()) {
-        sm_on_motion_done(&g_sm, now);
+    if (g_drop.pending && (g_sm.st == SM_PLACE || g_sm.st == SM_VERIFY)) {
+        uint8_t high = bsp_sensor_drop_ok();
+        if (!high) g_drop.saw_low = 1;
+        if (high && g_drop.saw_low) g_drop.triggered = 1;
+    }
+    if (g_motion.pending && bsp_motion_done()) {
+        g_motion.pending = 0;
+        sm_on_motion_done(&g_sm, g_motion.job, g_motion.oid,
+                          g_motion.phase, now);
     }
 
-    /* 5) 入盒确认：投放动作完成且传感器确认全件入盒才算成功。
-     *    （联调版 bsp_sensor_drop_ok() 恒 1；实机版接对射光电。） */
-    if (g_sm.st == SM_VERIFY) {
-        sm_on_verify(&g_sm, bsp_sensor_drop_ok(), now);
+    /* 5) 入盒反馈归属当前投放：实机等待低->高的新触发。
+     * 此处不把未触发视为明确失败；超时停车，不再次投放。
+     * 光电触发是否证明全件入盒，仍需机械位置与实测确认。 */
+    if (g_sm.st == SM_VERIFY && g_drop.pending) {
+#if BSP_STUB_MOTION
+        /* Explicit bench simulation, never used as real sensor acceptance. */
+        g_drop.triggered = 1;
+#endif
+        if (g_drop.triggered) {
+            g_drop.pending = 0;
+            sm_on_verify(&g_sm, g_drop.job, g_drop.oid, 1, now);
+        }
     }
 
     /* 6) 屏显完成回执：联调版在 ACT_DISPLAY_SHOW 里同步回调 sm_on_shown；

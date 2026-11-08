@@ -60,15 +60,11 @@
  * 注意：T_RESULT_MS × (SCAN_RETRY_MAX + 1) + T_DISPLAY_MS 必须小于 SINGLE_ITEM_MS，
  * 否则单件预算会先于重试触发。当前 4000×2 + 2000 = 10 s < 13 s。 */
 #define SCAN_RETRY_MAX       1           /* 同一件最多复拍次数（不含首次） */
-#define VERIFY_RETRY_MAX     1           /* 入盒未确认时允许重投的次数 */
+#define VERIFY_RETRY_MAX     0           /* 兼容旧配置；当前VERIFY超时停车，不自动重投 */
 #define HOME_RETRY_MAX       1
 
 /* ---------- 通信 ---------- */
-#define PROTO_LINE_MAX       256
-#define PROTO_FIELD_MAX      12          /* RESULT2 有 9 个字段，留余量 */
-#define PROTO_FIELD_LEN      48          /* 5 汉字 + 1 ASCII = 16 字节 = 32 hex，留余量；曾是 24，导致 DISPLAY2 名称截断(P0-1) */
-#define PROTO_RING_SIZE      512         /* 接收环形缓存 */
-#define LINK_DEDUP_WINDOW    64          /* 去重窗口（视觉侧缓存 64 条） */
+#include "protocol_config.h" /* Unique definitions now live in Config/. */
 
 /* ---------- 主循环 ---------- */
 #define APP_LOOP_MS          5u          /* 主循环周期 */

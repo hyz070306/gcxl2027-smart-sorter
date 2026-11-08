@@ -8,6 +8,7 @@
  *   - 状态机内部没有任何阻塞等待，也不调用 HAL。
  */
 #include "state_machine.h"
+#include "display_model.h"
 #include <string.h>
 
 /* ---------------------------------------------------------------- 内部工具 */
@@ -36,6 +37,13 @@ static void sm_touch(sm_t *sm, uint32_t now)
     sm->last_act_ms = now;
 }
 
+static uint8_t sm_matches(sm_t *sm, uint16_t job, uint16_t oid)
+{
+    if (sm->job == job && sm->oid == oid) return 1;
+    sm->rejected_events++;
+    return 0;
+}
+
 static void sm_fail(sm_t *sm, uint32_t now, uint8_t code)
 {
     sm->err = code;
@@ -49,6 +57,25 @@ static uint8_t sm_elapsed(const sm_t *sm, uint32_t now, uint32_t limit)
     return (uint8_t)((uint32_t)(now - sm->st_ms) > limit);
 }
 
+/* Current SORT2 dictionary is A..F. Coordinates stay those of the original
+ * pickup: a VIEW image may describe a different presentation plane. */
+static uint8_t sm_accept_box(sm_t *sm, const sm_input_t *in, uint32_t now)
+{
+    if (in->mark < 'A' || in->mark > 'F') {
+        sm->box_error = BOXMAP_BAD_CLASS;
+    } else {
+        sm->box_error = boxmap_accept(&sm->bm,
+                                     (uint8_t)(in->mark - 'A'), in->box);
+    }
+    if (sm->box_error != BOXMAP_ACCEPTED) {
+        sm_fail(sm, now, SM_ERR_BOX);
+        return 0;
+    }
+    sm->box = in->box;
+    sm->mark = in->mark;
+    return 1;
+}
+
 /* 每件开始：清掉上一件的残留 */
 static void sm_new_item(sm_t *sm, uint32_t now)
 {
@@ -56,6 +83,8 @@ static void sm_new_item(sm_t *sm, uint32_t now)
     sm->retry_verify = 0;
     sm->need_view = 0;
     sm->item_ok = 0;
+    sm->counted = 0;
+    sm->box_error = BOXMAP_ACCEPTED;
     sm->verify_result = 0;
     sm->box = 0;
     sm->mark = 0;
@@ -85,6 +114,7 @@ void sm_start(sm_t *sm, uint32_t now_ms)
     if (sm->job == 0) sm->job = 1;
     sm->oid = 1;
     sm->success = 0;
+    sm->placed = 0;
     sm->skipped = 0;
     sm->begin_sent = 0;
     sm->err = 0;
@@ -123,6 +153,7 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
             sm->act_sent = 1;
             c.act = ACT_MOTION_HOME;
             c.job = sm->job;
+            c.oid = sm->oid;
             sm_touch(sm, now_ms);
             return c;
         }
@@ -213,6 +244,11 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
         return c;
 
     case SM_VERIFY:
+        if (sm->counted) {
+            /* Already committed and DONE issued: re-entry cannot issue a new DONE. */
+            sm_goto(sm, SM_DISPLAY, now_ms);
+            return c;
+        }
         if (sm->verify_result == 1 && !sm->act_sent) {
             sm->act_sent = 1;
             sm->item_ok = 1;
@@ -220,7 +256,11 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
             c.job = sm->job;
             c.oid = sm->oid;
             c.box = sm->box;
-            boxmap_commit(&sm->bm, sm->box);
+            if (!sm->counted) {
+                boxmap_commit(&sm->bm, sm->box);
+                sm->counted = 1;
+                sm->placed++;
+            }
             sm_touch(sm, now_ms);
             sm_goto(sm, SM_DISPLAY, now_ms);
             return c;
@@ -237,13 +277,8 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
             return c;
         }
         if (sm_elapsed(sm, now_ms, T_VERIFY_MS)) {
-            /* 传感器没给结论：按失败处理，绝不虚报成功 */
-            if (sm->retry_verify < VERIFY_RETRY_MAX) {
-                sm->retry_verify++;
-                sm_goto(sm, SM_PLACE, now_ms);
-            } else {
-                sm->verify_result = 2;
-            }
+            /* Unknown physical outcome must not automatically drop again. */
+            sm_fail(sm, now_ms, SM_ERR_VERIFY);
         }
         return c;
 
@@ -293,6 +328,7 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
 void sm_on_result2(sm_t *sm, const sm_input_t *in, uint32_t now_ms)
 {
     if (sm == NULL || in == NULL) return;
+    if (!sm_matches(sm, in->job, in->oid)) return;
 
     if (sm->st == SM_WAIT_RESULT) {
         sm_touch(sm, now_ms);
@@ -327,18 +363,7 @@ void sm_on_result2(sm_t *sm, const sm_input_t *in, uint32_t now_ms)
             return;
         }
 
-        /* 正常分类：按"标记字符"当特征号做动态分箱 */
-        if (in->mark < 'A' || in->mark > 'P') {
-            sm->skipped++;
-            sm_goto(sm, SM_NEXT, now_ms);
-            return;
-        }
-        sm->box = boxmap_pick(&sm->bm, (uint8_t)(in->mark - 'A'));
-        if (sm->box == 0) {                     /* 无盒可用 → 不抓，跳过 */
-            sm->skipped++;
-            sm_goto(sm, SM_NEXT, now_ms);
-            return;
-        }
+        if (!sm_accept_box(sm, in, now_ms)) return;
         sm_goto(sm, SM_PICK, now_ms);
         return;
     }
@@ -346,18 +371,30 @@ void sm_on_result2(sm_t *sm, const sm_input_t *in, uint32_t now_ms)
     if (sm->st == SM_WAIT_VIEW) {
         sm_touch(sm, now_ms);
         if (in->ok) {
+            if (!sm_accept_box(sm, in, now_ms)) return;
             sm->need_view = 0;
             sm_goto(sm, SM_PLACE, now_ms);
         } else {
             sm_fail(sm, now_ms, SM_ERR_VIEW);
         }
+        return;
     }
+    sm->rejected_events++;
 }
 
 void sm_on_display2(sm_t *sm, const sm_input_t *in, uint32_t now_ms)
 {
     if (sm == NULL || in == NULL) return;
-    if (sm->st != SM_DISPLAY) return;
+    if (!sm_matches(sm, in->job, in->oid)) return;
+    if (sm->st != SM_DISPLAY) { sm->rejected_events++; return; }
+    display_item_t model;
+    if (in->box != sm->box || in->total != sm->placed ||
+        memchr(in->name_hex, '\0', sizeof(in->name_hex)) == NULL ||
+        !display_model_fill(&model, in, in->total)) {
+        sm->rejected_events++;
+        sm_fail(sm, now_ms, SM_ERR_DISPLAY);
+        return;
+    }
 
     sm->display_total = in->total;
     sm->image_id = in->image_id;
@@ -367,9 +404,15 @@ void sm_on_display2(sm_t *sm, const sm_input_t *in, uint32_t now_ms)
     sm_goto(sm, SM_SHOW, now_ms);
 }
 
-void sm_on_motion_done(sm_t *sm, uint32_t now_ms)
+void sm_on_motion_done(sm_t *sm, uint16_t job, uint16_t oid,
+                       sm_state_t phase, uint32_t now_ms)
 {
     if (sm == NULL) return;
+    if (!sm_matches(sm, job, oid)) return;
+    if (sm->st != phase || !sm->act_sent ||
+        (phase != SM_HOME && phase != SM_PICK && phase != SM_PLACE)) {
+        sm->rejected_events++; return;
+    }
     sm_touch(sm, now_ms);
 
     switch (sm->st) {
@@ -387,16 +430,23 @@ void sm_on_motion_done(sm_t *sm, uint32_t now_ms)
     }
 }
 
-void sm_on_verify(sm_t *sm, uint8_t in_box_ok, uint32_t now_ms)
+void sm_on_verify(sm_t *sm, uint16_t job, uint16_t oid,
+                  uint8_t in_box_ok, uint32_t now_ms)
 {
-    if (sm == NULL || sm->st != SM_VERIFY) return;
+    if (sm == NULL) return;
+    if (!sm_matches(sm, job, oid)) return;
+    if (sm->st != SM_VERIFY || sm->verify_result != 0) {
+        sm->rejected_events++; return;
+    }
     sm->verify_result = in_box_ok ? 1u : 2u;
     sm->st_ms = now_ms;
 }
 
-void sm_on_shown(sm_t *sm, uint32_t now_ms)
+void sm_on_shown(sm_t *sm, uint16_t job, uint16_t oid, uint32_t now_ms)
 {
-    if (sm == NULL || sm->st != SM_SHOW) return;
+    if (sm == NULL) return;
+    if (!sm_matches(sm, job, oid)) return;
+    if (sm->st != SM_SHOW || !sm->act_sent) { sm->rejected_events++; return; }
     sm_touch(sm, now_ms);
     sm_goto(sm, SM_NEXT, now_ms);
 }

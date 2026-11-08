@@ -33,10 +33,10 @@ void link_init(link_t *lk, const link_io_t *io, link_on_frame_fn cb, void *user)
 /* 处理一整行 */
 static void link_handle_line(link_t *lk, char *line)
 {
-    /* proto_frame_t 实测 600 B（12×48 + 头），放栈上会把 link_handle_line
-     * 的峰值推到 ~1 KB，压死 1 KB 栈（_Min_Stack_Size=0x400）。
-     * 本函数只在主循环 link_feed() 里单线程调用，static 安全；
-     * 代价是 600 B RAM，换来不必改 .ld 的栈。 */
+    /* Frame storage is static to avoid large automatic allocations. With
+     * 65-byte fields this is 804 bytes on ARM (previously 600 with 48-byte
+     * fields). Only call link_feed from the main loop; callbacks must not
+     * reenter any link instance. The current linker stack reserve is 2 KB. */
     static proto_frame_t fr;
     proto_status_t st = proto_parse(line, &fr);
 
@@ -45,6 +45,16 @@ static void link_handle_line(link_t *lk, char *line)
         return;
     }
 
+    /* RX is the vision endpoint. Do not let echoed controller frames poison
+     * the remote SEQ window. A CRC-valid HELLO must bypass stale dedup state:
+     * the camera restarts its TX sequence on reboot. */
+    if (fr.src != 'M') {
+        lk->rx_bad++;
+        return;
+    }
+    if (fr.id == MSG_HELLO) {
+        lk->seen_cnt = lk->seen_head = 0;
+    }
     /* 去重：同一 SEQ 只上报一次 */
     if (link_seen(lk, fr.seq)) {
         lk->rx_dup++;
@@ -55,7 +65,8 @@ static void link_handle_line(link_t *lk, char *line)
     lk->rx_frames++;
     if (lk->cb != NULL) {
         lk->cb(&fr, lk->cb_user);
-    }}
+    }
+}
 
 void link_feed(link_t *lk, const uint8_t *data, uint16_t len)
 {

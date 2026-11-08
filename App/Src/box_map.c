@@ -1,9 +1,29 @@
 /**
  * @file  box_map.c
- * @brief 动态箱位映射实现
+ * @brief 指定箱号账本；pick保留旧动态策略
  */
 #include "box_map.h"
 #include <string.h>
+
+boxmap_result_t boxmap_accept(box_map_t *bm, uint8_t feature_id, uint8_t box)
+{
+    if (bm == NULL) return BOXMAP_BAD_CONTEXT;
+    if (feature_id >= FEATURE_SLOTS) return BOXMAP_BAD_CLASS;
+    if (box < 1u || box > BOX_COUNT) return BOXMAP_BAD_BOX;
+    uint8_t bound = bm->feat_box[feature_id];
+    if (bound != 0u && bound != box) return BOXMAP_CLASS_MOVED;
+    for (uint8_t f = 0; f < FEATURE_SLOTS; ++f) {
+        if (f != feature_id && bm->feat_box[f] == box) return BOXMAP_BOX_MIXED;
+    }
+    if (bm->box_count[box - 1u] >= BOX_CAPACITY) return BOXMAP_BOX_FULL;
+    if (bound == 0u && bm->box_count[box - 1u] != 0u) return BOXMAP_BAD_CONTEXT;
+    /* Commit the binding only after every validation succeeded. */
+    if (bound == 0u) {
+        bm->feat_box[feature_id] = box;
+        bm->feat_used++;
+    }
+    return BOXMAP_ACCEPTED;
+}
 
 void boxmap_init(box_map_t *bm)
 {

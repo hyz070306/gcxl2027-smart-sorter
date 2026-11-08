@@ -12,7 +12,7 @@
 #define PROTOCOL_H
 
 #include <stdint.h>
-#include "app_config.h"
+#include "protocol_config.h"
 
 typedef enum {
     PROTO_OK = 0,

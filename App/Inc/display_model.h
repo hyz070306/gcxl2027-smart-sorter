@@ -18,7 +18,7 @@ typedef struct {
     uint16_t index;        /* 序号 = 本件是第几件成功的 */
     uint16_t total;        /* 分拣成功总数量 */
     uint8_t  image_id;     /* 预存图片编号，0 = 无图（不合法） */
-    char     name[32];     /* UTF-8 中文名，解码后 */
+    char     name[33];     /* 最多32字节名称 + NUL，对应64个HEX字符 */
     uint8_t  valid;        /* 四项齐全才置 1 */
 } display_item_t;
 

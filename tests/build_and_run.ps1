@@ -17,23 +17,26 @@ $out   = Join-Path $tests '_build'
 if (-not (Test-Path $out)) { New-Item -ItemType Directory -Path $out | Out-Null }
 
 $src = @(
-    (Join-Path $root 'App\Src\protocol.c'),
+    (Join-Path $root 'Comm\Src\protocol.c'),
     (Join-Path $root 'App\Src\box_map.c'),
     (Join-Path $root 'App\Src\state_machine.c'),
     (Join-Path $root 'App\Src\display_model.c'),
     (Join-Path $root 'Comm\Src\link.c'),
+    (Join-Path $root 'Comm\Src\vision_client.c'),
     (Join-Path $tests 'test_main.c'),
     (Join-Path $tests 'test_protocol.c'),
     (Join-Path $tests 'test_boxmap.c'),
     (Join-Path $tests 'test_link.c'),
     (Join-Path $tests 'test_display.c'),
     (Join-Path $tests 'test_sm.c'),
-    (Join-Path $tests 'test_integration.c')
+    (Join-Path $tests 'test_integration.c'),
+    (Join-Path $tests 'test_vision_client.c')
 )
 
 $inc = @(
     "-I$(Join-Path $root 'App\Inc')",
     "-I$(Join-Path $root 'Comm\Inc')",
+    "-I$(Join-Path $root 'Config')",
     "-I$tests"
 )
 
@@ -55,4 +58,33 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host 'build ok, running...' -ForegroundColor Green
 Write-Host ''
 & $exe
-exit $LASTEXITCODE
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# Real scheduler + fake IO: abort must cancel any delayed claw opening.
+$motionExe = Join-Path $out 'motion_abort.exe'
+& $gcc -std=c11 -O1 -Wall -Wextra -Werror -pedantic -DBSP_STUB_MOTION=0 `
+    "-I$(Join-Path $root 'App\Inc')" "-I$(Join-Path $root 'Config')" `
+    "-I$(Join-Path $root 'Bsp\Inc')" `
+    (Join-Path $root 'Bsp\Src\bsp_motion.c') `
+    (Join-Path $tests 'test_motion_abort.c') -o $motionExe
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $motionExe
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# Actual App source with fake hardware: test both real sensor and bench branches.
+foreach ($stub in @(0, 1)) {
+    $appExe = Join-Path $out "app_identity_$stub.exe"
+    & $gcc -std=c11 -O1 -Wall -Wextra -Werror -pedantic `
+        "-DBSP_STUB_MOTION=$stub" -DBSP_BENCH_MIRROR=0 @inc `
+        "-I$(Join-Path $root 'Bsp\Inc')" `
+        (Join-Path $tests 'test_app_identity.c') `
+        (Join-Path $root 'App\Src\state_machine.c') `
+        (Join-Path $root 'App\Src\box_map.c') `
+        (Join-Path $root 'App\Src\display_model.c') `
+        (Join-Path $root 'Comm\Src\protocol.c') `
+        (Join-Path $root 'Comm\Src\link.c') -o $appExe
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $appExe
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+exit 0

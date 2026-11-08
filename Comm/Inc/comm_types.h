@@ -1,10 +1,27 @@
-/**
- * @brief 视觉结果、显示信息、事件和错误类型。不要复制草案中未确认的状态枚举；实现时同步最终协议。
- * @status PLANNED：占位，尚未被任何现有模块引用。
- */
-#ifndef SMARTSORTER_COMM_COMM_TYPES_H
-#define SMARTSORTER_COMM_COMM_TYPES_H
-
-/* TODO: 实现时定义类型。 */
-
+#ifndef SMARTSORTER_COMM_TYPES_H
+#define SMARTSORTER_COMM_TYPES_H
+#include <stdint.h>
+#define VISION_NAME_MAX 32u
+#define VISION_NAME_CAP (VISION_NAME_MAX + 1u)
+typedef enum {
+    VS_OK, VS_NEED_VIEW, VS_NO_OBJECT, VS_LOW_CONF, VS_CONFLICT,
+    VS_BOX_FULL, VS_UNCALIBRATED, VS_OUT_OF_RANGE
+} vision_status_t;
+typedef enum {
+    VE_NONE, VE_TIMEOUT, VE_BUDGET, VE_RESTARTED, VE_PROTOCOL,
+    VE_EVT_OVERFLOW, VE_TX_FAIL, VE_REMOTE, VE_RECOVERY_UNCONFIRMED
+} vision_err_t;
+typedef struct {
+    uint16_t job, oid;
+    vision_status_t status;
+    uint8_t box, mark;
+    int16_t x10, y10, yaw10;
+    uint16_t confidence;
+} vision_result_t;
+typedef struct {
+    uint16_t job, oid;
+    uint8_t box, image_id;
+    uint16_t total;
+    char name_utf8[VISION_NAME_CAP];
+} vision_display_t;
 #endif

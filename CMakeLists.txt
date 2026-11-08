@@ -49,8 +49,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/state_machine.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/box_map.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/display_model.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/App/Src/protocol.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Src/protocol.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Src/link.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Src/vision_client.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_time.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_uart.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_motor.c
@@ -66,6 +67,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
     ${CMAKE_CURRENT_SOURCE_DIR}/App/Inc
     ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/Config
     ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Inc
 )
 
