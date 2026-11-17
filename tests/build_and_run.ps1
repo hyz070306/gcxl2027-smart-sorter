@@ -23,6 +23,8 @@ $src = @(
     (Join-Path $root 'App\Src\display_model.c'),
     (Join-Path $root 'Comm\Src\link.c'),
     (Join-Path $root 'Comm\Src\vision_client.c'),
+    (Join-Path $root 'Comm\Src\tjc_protocol.c'),
+    (Join-Path $root 'Comm\Src\screen_client.c'),
     (Join-Path $tests 'test_main.c'),
     (Join-Path $tests 'test_protocol.c'),
     (Join-Path $tests 'test_boxmap.c'),
@@ -30,7 +32,8 @@ $src = @(
     (Join-Path $tests 'test_display.c'),
     (Join-Path $tests 'test_sm.c'),
     (Join-Path $tests 'test_integration.c'),
-    (Join-Path $tests 'test_vision_client.c')
+    (Join-Path $tests 'test_vision_client.c'),
+    (Join-Path $tests 'test_screen_client.c')
 )
 
 $inc = @(
@@ -81,6 +84,8 @@ foreach ($stub in @(0, 1)) {
         (Join-Path $root 'App\Src\state_machine.c') `
         (Join-Path $root 'App\Src\box_map.c') `
         (Join-Path $root 'App\Src\display_model.c') `
+        (Join-Path $root 'Comm\Src\tjc_protocol.c') `
+        (Join-Path $root 'Comm\Src\screen_client.c') `
         (Join-Path $root 'Comm\Src\protocol.c') `
         (Join-Path $root 'Comm\Src\link.c') -o $appExe
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -31,6 +31,7 @@
 #include <sys/times.h>
 
 /* USER CODE BEGIN includes */
+#include "app_config.h"
 #include "bsp_uart.h"
 /* USER CODE END includes */
 
@@ -85,10 +86,15 @@ __attribute__((weak)) int _write(int file, char *ptr, int len)
 {
   (void)file;
   /* USER CODE BEGIN _write */
-  /* printf 重定向到屏幕口（UART5，PC12/PD2）。
-   * BSP_BENCH_MIRROR=1 时用 USB-TTL 接 PC12 看日志；
-   * 接真屏前必须把调试输出改到 SWO/独立 UART，否则会污染淘晶驰指令流。 */
+#if BSP_BENCH_MIRROR
   return (bsp_uart_write(bsp_uart_screen(), (const uint8_t *)ptr, (uint16_t)len) == 0) ? len : -1;
+#else
+  /* UART5 exclusively carries HMI frames in the real-screen build. */
+  (void)ptr;
+  (void)len;
+  errno = ENODEV;
+  return -1;
+#endif
   /* USER CODE END _write */
   /* 兜底，避免部分工具链警告缺 return */
 

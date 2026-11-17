@@ -11,6 +11,7 @@
 #include "link.h"
 #include "state_machine.h"
 #include "display_model.h"
+#include "screen_client.h"
 
 #include "bsp_time.h"
 #include "bsp_uart.h"
@@ -30,6 +31,9 @@ static sm_t      g_sm;
 static link_t    g_link;
 static uint32_t  g_last_poll;
 static display_item_t g_disp;
+#if !BSP_STUB_SCREEN
+static screen_client_t g_screen;
+#endif
 /* Capture identity when the action starts, never when a late level is read. */
 static struct {
     uint16_t job, oid;
@@ -89,6 +93,28 @@ static int vision_write(const uint8_t *buf, uint16_t len, void *user)
 }
 
 static const link_io_t g_vision_io = { vision_write, NULL };
+
+#if !BSP_STUB_SCREEN
+static int screen_write(const uint8_t *bytes, uint16_t length, void *user)
+{
+    (void)user;
+    return bsp_uart_write(bsp_uart_screen(), bytes, length);
+}
+
+static void app_screen_poll(void)
+{
+    if (g_sm.st != SM_SHOW) return;
+    screen_poll(&g_screen, bsp_now_ms());
+    uint16_t job, oid;
+    screen_status_t status = screen_result(&g_screen, &job, &oid);
+    if (status == SCREEN_APPLIED) {
+        sm_on_shown(&g_sm, job, oid, bsp_now_ms());
+    } else if (status == SCREEN_TX_ERROR || status == SCREEN_REPLY_ERROR ||
+               status == SCREEN_TIMEOUT) {
+        sm_on_error(&g_sm, SM_ERR_SHOW, bsp_now_ms());
+    }
+}
+#endif
 
 /* ---------------------------------------------------------------- 帧分发 */
 
@@ -217,9 +243,9 @@ static void app_exec(const sm_cmd_t *c)
         /* 先把四项整理成模型，再下发到屏 */
         sm_input_t din;
         memset(&din, 0, sizeof(din));
-        din.total    = g_sm.display_total;
-        din.image_id = g_sm.image_id;
-        memcpy(din.name_hex, g_sm.name_hex, sizeof(din.name_hex));
+        din.total    = c->total;
+        din.image_id = c->image_id;
+        memcpy(din.name_hex, c->name_hex, sizeof(din.name_hex));
 
         /* 序号用成功总数（跳过的 oid 不占序号，避免屏上跳号被扣分） */
         if (display_model_fill(&g_disp, &din, din.total)) {
@@ -229,15 +255,26 @@ static void app_exec(const sm_cmd_t *c)
                 printf("SHOW %s\r\n", line);
             }
 #endif
-            /* TODO：按淘晶驰协议写四个控件；写完后调 sm_on_shown()。
-             * 联调版先同步回执（printf 本身就是阻塞完成的）。 */
-#if BSP_STUB_MOTION
+#if BSP_STUB_SCREEN
             sm_on_shown(&g_sm, c->job, c->oid, bsp_now_ms());
+#else
+            screen_item_t item = {
+                .job = c->job,
+                .oid = c->oid,
+                .index = g_disp.index,
+                .total = g_disp.total,
+                .pic_id = g_disp.image_id
+            };
+            memcpy(item.name, g_disp.name, sizeof(item.name));
+            if (screen_show(&g_screen, &item, T_SCREEN_REPLY_MS) != 0) {
+                sm_on_error(&g_sm, SM_ERR_SHOW, bsp_now_ms());
+            }
 #endif
         } else {
 #if BSP_BENCH_MIRROR
             printf("SHOW 四项不完整，上屏会扣分\r\n");
 #endif
+            sm_on_error(&g_sm, SM_ERR_SHOW, bsp_now_ms());
         }
         break;
     }
@@ -354,6 +391,9 @@ void app_init(void)
     memset(&g_drop, 0, sizeof(g_drop));
     g_request_seq = 0;
     display_model_init(&g_disp);
+#if !BSP_STUB_SCREEN
+    screen_init(&g_screen, (comm_io_t){screen_write, NULL});
+#endif
 
     /* 协议自检：不通过就不要进比赛流程 */
     int rc = proto_selftest();
@@ -376,6 +416,12 @@ void app_poll(void)
     /* 1) 把视觉口收到的字节喂给链路层（切行 + CRC + 去重） */
     uint8_t buf[64];
     uint16_t n;
+#if !BSP_STUB_SCREEN
+    /* Drain startup or old replies before starting a new display transaction. */
+    while ((n = bsp_uart_read(bsp_uart_screen(), buf, sizeof(buf))) > 0) {
+        if (g_sm.st == SM_SHOW) screen_feed(&g_screen, buf, n, bsp_now_ms());
+    }
+#endif
     while ((n = bsp_uart_read(bsp_uart_vision(), buf, sizeof(buf))) > 0) {
 #if BSP_STUB_MOTION
         scan_inject_start(buf, n);
@@ -421,8 +467,9 @@ void app_poll(void)
         }
     }
 
-    /* 6) 屏显完成回执：联调版在 ACT_DISPLAY_SHOW 里同步回调 sm_on_shown；
-     *    正式版等淘晶驰屏的应答/回读后改成事件驱动（见 app_exec）。 */
+#if !BSP_STUB_SCREEN
+    app_screen_poll();
+#endif
 
     /* 7) 串口硬件错误观测（P0-3 配套）：ORE/FE/NE 计数有变化就打一行。
      *    平时静默，拔插线/毛刺时立刻在日志上看到，台架排障用。

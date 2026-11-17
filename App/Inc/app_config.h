@@ -21,13 +21,18 @@
 #define BSP_STUB_MOTION      1
 #endif
 
-/* ---------- 台架观测开关（与 BSP_STUB_MOTION 解耦）----------
- * 1 = UART5（屏口）临时当调试口：视觉帧镜像到屏口，应用层 printf 也走 UART5。
- *     单根 USB-TTL 接 PC12 就能看到双向对话。
- * 0 = UART5 归真屏：不镜像、不打印，避免 printf 文本进淘晶驰指令缓冲。
- * 默认跟随 BSP_STUB_MOTION；接真屏前必须显式置 0（见 05 文档 Phase 2）。 */
+/* 真屏与机构可独立联调。仅无屏台架构建可启用模拟显示。 */
+#ifndef BSP_STUB_SCREEN
+#define BSP_STUB_SCREEN      0
+#endif
+
+/* 1 = 无屏台架上将视觉帧和 printf 日志送到 UART5。 */
 #ifndef BSP_BENCH_MIRROR
-#define BSP_BENCH_MIRROR     BSP_STUB_MOTION
+#define BSP_BENCH_MIRROR     BSP_STUB_SCREEN
+#endif
+
+#if !BSP_STUB_SCREEN && BSP_BENCH_MIRROR
+#error "UART5 is reserved for the X5 screen"
 #endif
 
 /* ---------- 赛规相关 ---------- */
@@ -55,6 +60,7 @@
 #define T_VERIFY_MS          800u        /* 等入盒确认 */
 #define T_DISPLAY_MS         2000u       /* 等 DISPLAY2 */
 #define T_SHOWN_MS           1500u       /* 等屏显完成回执 */
+#define T_SCREEN_REPLY_MS    250u        /* 单条 X5 命令的执行回包预算 */
 
 /* ---------- 重试 ----------
  * 注意：T_RESULT_MS × (SCAN_RETRY_MAX + 1) + T_DISPLAY_MS 必须小于 SINGLE_ITEM_MS，

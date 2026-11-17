@@ -11,7 +11,10 @@ static uint16_t remote_seq;
 static char rx[4096];
 static size_t rx_len, rx_pos;
 struct bsp_uart_s { int unused; };
-static struct bsp_uart_s uart;
+static struct bsp_uart_s uart, screen_uart;
+static uint8_t screen_rx[16];
+static uint16_t screen_rx_length;
+static unsigned screen_commands;
 
 #define EXPECT(x) do { ++checks; if (!(x)) { \
     fprintf(stderr, "app_identity:%d: %s\n", __LINE__, #x); exit(1); \
@@ -21,21 +24,39 @@ void bsp_time_init(void) {}
 uint32_t bsp_now_ms(void) { return clock_ms; }
 void bsp_uart_init_all(void) {}
 bsp_uart_t *bsp_uart_vision(void) { return &uart; }
-bsp_uart_t *bsp_uart_screen(void) { return &uart; }
+bsp_uart_t *bsp_uart_screen(void) { return &screen_uart; }
 int bsp_uart_write(bsp_uart_t *u, const uint8_t *buf, uint16_t len)
 {
-    (void)u;
+    if (u == &screen_uart) {
+        static const char *const commands[] = {
+            "tName.txt=\"DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\"",
+            "nIndex.val=1", "nTotal.val=1", "pItem.pic=2"
+        };
+        const char *cmd = screen_commands == 4 ? "tName.txt=\"C\"" :
+                          commands[screen_commands % 4];
+        size_t n = strlen(cmd);
+        EXPECT(len == n + 3 && memcmp(buf, cmd, n) == 0);
+        EXPECT(memcmp(buf + n, "\xff\xff\xff", 3) == 0);
+        ++screen_commands;
+        return 0;
+    }
     char line[PROTO_LINE_MAX]; proto_frame_t fr;
     EXPECT(len < sizeof(line));
     memcpy(line, buf, len); line[len] = '\0';
     EXPECT(proto_parse(line, &fr) == PROTO_OK);
     if (fr.id == MSG_DONE) { ++done_frames; EXPECT(!strcmp(fr.f[2], "3")); }
     if (fr.id == MSG_SHOWN) ++shown_frames;
-    return len;
+    return 0;
 }
 uint16_t bsp_uart_read(bsp_uart_t *u, uint8_t *buf, uint16_t cap)
 {
-    (void)u;
+    if (u == &screen_uart) {
+        EXPECT(screen_rx_length <= cap);
+        uint16_t length = screen_rx_length;
+        memcpy(buf, screen_rx, length);
+        screen_rx_length = 0;
+        return length;
+    }
     size_t n = rx_len - rx_pos;
     if (n > cap) n = cap;
     memcpy(buf, rx + rx_pos, n); rx_pos += n;
@@ -68,6 +89,13 @@ void bsp_motion_tick(uint32_t now) { (void)now; }
 uint8_t bsp_motion_done(void) { return motion_done; }
 
 static void poll(void) { clock_ms += APP_LOOP_MS; app_poll(); }
+static void screen_reply(const uint8_t *data, uint16_t length)
+{
+    EXPECT(length <= sizeof(screen_rx));
+    memcpy(screen_rx, data, length);
+    screen_rx_length = length;
+    poll();
+}
 static void send_frame(const char *type, const char *const *f, uint8_t nf)
 {
     int n = proto_build(rx, sizeof(rx), 'M', ++remote_seq, type, f, nf);
@@ -82,13 +110,14 @@ static void result(const char *job, const char *oid, const char *box, const char
 static void display(const char *oid, const char *box, const char *total,
                     const char *name)
 {
-    const char *f[] = {"1", oid, box, "3", total, name};
+    const char *f[] = {"1", oid, box, "2", total, name};
     send_frame("DISPLAY2", f, 6);
 }
 static void begin(void)
 {
     clock_ms = 0; picks = drops = aborts = done_frames = shown_frames = 0;
     rx_len = rx_pos = 0; remote_seq = 100; start_button = 0;
+    screen_rx_length = 0; screen_commands = 0;
     motion_done = 0; drop_level = 1; app_init();
     poll(); EXPECT(g_sm.st == SM_HOME);
     motion_done = 1; poll(); EXPECT(g_sm.st == SM_READY);
@@ -132,12 +161,23 @@ int main(void)
     poll(); poll(); EXPECT(done_frames == 1);
     display("2", "3", "1", "43"); EXPECT(g_sm.st == SM_DISPLAY);
     char name[65]; memset(name, '4', 64); name[64] = '\0';
+    /* A startup frame and an old ACK queued before the first TX are discarded. */
+    static const uint8_t startup[] = {0x88, 255, 255, 255, 1, 255, 255, 255};
+    memcpy(screen_rx, startup, sizeof(startup));
+    screen_rx_length = sizeof(startup);
     display("1", "3", "1", name);
     EXPECT(strlen(g_disp.name) == 32 && g_disp.total == 1);
-#if !BSP_STUB_MOTION
-    EXPECT(g_sm.st == SM_SHOW);
-    sm_on_shown(&g_sm, 1, 1, clock_ms); /* Emulate tagged screen completion. */
-#endif
+    EXPECT(g_sm.st == SM_SHOW && screen_commands == 1);
+    static const uint8_t ack[] = {1, 255, 255, 255};
+    screen_reply(ack, 2);
+    EXPECT(g_sm.st == SM_SHOW && screen_commands == 1);
+    screen_reply(ack + 2, 2);
+    EXPECT(g_sm.st == SM_SHOW && screen_commands == 2);
+    screen_reply(ack, sizeof(ack));
+    screen_reply(ack, sizeof(ack));
+    EXPECT(g_sm.st == SM_SHOW && screen_commands == 4 && g_sm.success == 0);
+    screen_reply(ack, sizeof(ack));
+    EXPECT(g_sm.st == SM_NEXT && screen_commands == 4);
     poll(); poll(); EXPECT(g_sm.st == SM_WAIT_RESULT && g_sm.oid == 2);
     result("1", "1", "2", "100");
     EXPECT(g_sm.st == SM_WAIT_RESULT && g_sm.box == 0 && picks == 1);
@@ -153,6 +193,27 @@ int main(void)
         EXPECT(g_sm.st == SM_FAULT && g_sm.err == SM_ERR_DISPLAY);
         EXPECT(g_sm.placed == 1 && boxmap_count(&g_sm.bm, 3) == 1);
         EXPECT(aborts == 1 && !g_motion.pending && !g_drop.pending);
+    }
+    for (unsigned timeout = 0; timeout < 2; ++timeout) {
+        begin(); place();
+#if !BSP_STUB_MOTION
+        drop_level = 0; poll(); drop_level = 1; poll();
+#endif
+        poll();
+        /* Reuse the same display input as the success case. */
+        display("1", "3", "1", name);
+        EXPECT(screen_commands == 1 && g_sm.st == SM_SHOW);
+        if (timeout) {
+            clock_ms += T_SCREEN_REPLY_MS;
+            poll();
+        } else {
+            static const uint8_t bad_reply[] = {0x1a, 255, 255, 255};
+            screen_reply(bad_reply, sizeof(bad_reply));
+        }
+        EXPECT(g_sm.st == SM_FAULT && g_sm.err == SM_ERR_SHOW);
+        screen_reply(ack, sizeof(ack));
+        EXPECT(screen_commands == 1 && aborts == 1 && drops == 1);
+        EXPECT(g_sm.placed == 1 && g_sm.success == 0 && g_sm.oid == 1);
     }
 #if !BSP_STUB_MOTION
     begin(); place();

@@ -17,6 +17,7 @@ int main(void)
         { "statemachine", test_sm   },
         { "integration", test_integration },
         { "vision_client", test_vision_client },
+        { "screen_client", test_screen_client },
     };
 
     const int n = (int)(sizeof(cases) / sizeof(cases[0]));

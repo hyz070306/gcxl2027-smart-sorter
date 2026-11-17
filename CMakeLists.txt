@@ -52,6 +52,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Src/protocol.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Src/link.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Src/vision_client.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Src/tjc_protocol.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Comm/Src/screen_client.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_time.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_uart.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Bsp/Src/bsp_motor.c

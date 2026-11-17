@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>智能分拣 · X5 800 × 480</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: #080f1a; color: #f1f5ff; font-family: "Microsoft YaHei", sans-serif; }
+  .preview { max-width: 800px; margin: auto; container-type: inline-size; }
+  main { position: relative; aspect-ratio: 5 / 3; background: #101c2d url("x5/background.png") center / 100% 100%; }
+  .field { position: absolute; left: var(--x); top: var(--y); width: var(--w); height: var(--h); display: flex; align-items: center; overflow: hidden; }
+  #status { justify-content: flex-end; color: #5eead4; font-size: 3cqw; }
+  #item { object-fit: fill; }
+  #name { font-size: 4.5cqw; font-weight: 700; overflow-wrap: anywhere; line-height: 1.1; }
+  .number { font-size: 6cqw; font-weight: 700; font-variant-numeric: tabular-nums; }
+  #detail { font-size: 2.5cqw; color: #b1c1d8; }
+  nav { padding-top: 14px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: #b1c1d8; }
+  button { background: #243650; color: #fff; border: 1px solid #50647e; padding: 8px 14px; border-radius: 6px; cursor: pointer; }
+  button[aria-pressed="true"] { background: #5eead4; color: #101c2d; border-color: #5eead4; }
+</style>
+<div class="preview">
+  <main aria-label="800 × 480 串口屏预览">
+    <div class="field" id="status" role="status"></div>
+    <img class="field" id="item" alt="">
+    <div class="field" id="name" aria-label="货物名称"></div>
+    <div class="field number" id="index" aria-label="当前序号"></div>
+    <div class="field number" id="total" aria-label="成功总数"></div>
+    <div class="field" id="detail"></div>
+  </main>
+  <nav aria-label="浏览器预览控制">
+    <span>预览状态</span>
+    <button data-mode="0">待机</button>
+    <button data-mode="1">分拣中</button>
+    <button data-mode="2">完成</button>
+    <button data-mode="3">异常</button>
+  </nav>
+</div>
+<script>
+  const fields = {
+    status: [536, 18, 240, 38],
+    item: [44, 152, 280, 228],
+    name: [380, 150, 376, 80],
+    index: [397, 288, 140, 66],
+    total: [588, 288, 150, 66],
+    detail: [24, 428, 752, 36]
+  };
+  for (const [id, [x, y, w, h]] of Object.entries(fields)) {
+    const field = document.getElementById(id);
+    for (const [property, percent] of Object.entries({ x: x / 8, y: y / 4.8, w: w / 8, h: h / 4.8 })) {
+      field.style.setProperty('--' + property, percent + '%');
+    }
+  }
+  const modes = [
+    ['待机', '—', '0', '0', '等待分拣启动'],
+    ['分拣中', '红色正方体', '3', '3', '当前货物已确认入盒'],
+    ['本轮完成', '红色正方体', '12', '12', '保留最后一件分拣结果'],
+    ['已停车', '红色正方体', '3', '3', '当前货物入盒未确认，保留上一件结果']
+  ];
+  const buttons = document.querySelectorAll('button[data-mode]');
+  function show(mode) {
+    ['status', 'name', 'index', 'total', 'detail'].forEach((id, i) => {
+      document.getElementById(id).textContent = modes[mode][i];
+    });
+    const item = document.getElementById('item');
+    item.src = mode === 0 ? 'x5/empty.png' : 'x5/sample-red-cube.png';
+    item.alt = mode === 0 ? '暂无货物图片' : '红色正方体示例图';
+    document.getElementById('status').style.color = mode === 3 ? '#fda4af' : '#5eead4';
+    buttons.forEach(button => button.setAttribute('aria-pressed', Number(button.dataset.mode) === mode));
+  }
+  buttons.forEach(button => button.addEventListener('click', () => show(Number(button.dataset.mode))));
+  show(1);
+</script>
+</html>
