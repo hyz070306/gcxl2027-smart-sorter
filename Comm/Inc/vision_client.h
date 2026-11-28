@@ -3,15 +3,19 @@
 #include "comm_types.h"
 #include "link.h"
 #define VISION_EVENT_CAP 8u
+#ifndef VISION_ALLOW_BENCH
+#define VISION_ALLOW_BENCH 0
+#endif
 typedef enum {
     VISION_EVT_NONE, VISION_EVT_READY, VISION_EVT_BEGIN_ACK,
     VISION_EVT_RESULT, VISION_EVT_DISPLAY, VISION_EVT_RELEASED,
-    VISION_EVT_SHOWN_READY, VISION_EVT_ABORTED, VISION_EVT_ERROR
+    VISION_EVT_SHOWN_ACK, VISION_EVT_ABORTED, VISION_EVT_ERROR
 } vision_evt_t;
 /* Events own their payload: later replies cannot overwrite a taken event. */
 typedef struct {
     vision_evt_t type;
     vision_err_t error;
+    uint16_t job, oid;
     vision_result_t result;
     vision_display_t display;
 } vision_event_t;
@@ -28,10 +32,10 @@ typedef struct {
     vision_event_t queue[VISION_EVENT_CAP];
     vision_result_t result;
     uint8_t state, qhead, qtail, qcount, retry_left, deadline_enabled;
-    uint8_t latched_error;
+    uint8_t latched_error, hello_valid;
     vision_err_t error;
     uint16_t pending_seq, job, oid, last_oid, total;
-    uint32_t now, sent_at, wait_ms, item_deadline;
+    uint32_t now, sent_at, wait_ms, item_deadline, phase_deadline;
     uint32_t rejected_frames;
 } vision_client_t;
 
@@ -57,5 +61,7 @@ int vision_recover(vision_client_t *vc);
 void vision_feed(vision_client_t *vc, const uint8_t *data, uint16_t len, uint32_t now);
 int vision_poll(vision_client_t *vc, uint32_t now, vision_event_t *event);
 vision_err_t vision_error(const vision_client_t *vc);
+/* Stop all pending traffic after a local application fault. */
+void vision_stop(vision_client_t *vc);
 int vision_is_busy(const vision_client_t *vc);
 #endif

@@ -10,7 +10,7 @@
 /* ---------- 版本 ---------- */
 #define APP_VERSION          "0.2.0"
 #define PROTO_TAG            "SORT2"     /* 与视觉约定的标识 */
-#define PROTO_VERSION        "2.0.0"
+#define PROTO_VERSION        SORT2_VERSION
 
 /* ---------- 串口联调版开关 ----------
  * 1 = 不依赖电机/传感器硬件：机构动作立即完成、传感器读安全值、不碰
@@ -48,26 +48,14 @@
 #define IDLE_WATCHDOG_MS     14000u      /* 距上次有效动作超过此值 → 强制自救 */
 
 /* ---------- 各状态超时 ---------- */
-#define T_BOOT_MS            500u        /* 上电自检 */
-#define T_HOME_MS            6000u       /* 回零 */
-#define T_SCAN_SEND_MS       100u        /* 发 SCAN 命令本身的时限（内部时序，不上线）。
-                                          * 当前 SM_SCAN 一拍即发、未引用此宏，保留作文档；
-                                          * 将来做发送异步化时启用。 */
-#define T_SCAN_TIMEOUT_MS    2500u       /* SCAN 帧的 timeout_ms 字段（视觉采样上限，见 SORT2 文档） */
-#define T_RESULT_MS          4000u       /* 等 RESULT2（视觉侧建议 3.5 s 起） */
-#define T_VIEW_MS            5000u       /* 等复检 RESULT2 */
-#define T_ACTION_MS          4000u       /* 单次机构动作（抓/投） */
-#define T_VERIFY_MS          800u        /* 等入盒确认 */
-#define T_DISPLAY_MS         2000u       /* 等 DISPLAY2 */
-#define T_SHOWN_MS           1500u       /* 等屏显完成回执 */
-#define T_SCREEN_REPLY_MS    250u        /* 单条 X5 命令的执行回包预算 */
-
-/* ---------- 重试 ----------
- * 注意：T_RESULT_MS × (SCAN_RETRY_MAX + 1) + T_DISPLAY_MS 必须小于 SINGLE_ITEM_MS，
- * 否则单件预算会先于重试触发。当前 4000×2 + 2000 = 10 s < 13 s。 */
-#define SCAN_RETRY_MAX       1           /* 同一件最多复拍次数（不含首次） */
-#define VERIFY_RETRY_MAX     0           /* 兼容旧配置；当前VERIFY超时停车，不自动重投 */
-#define HOME_RETRY_MAX       1
+#define T_HOME_MS            6000u
+#define T_SCAN_TIMEOUT_MS    SORT2_SCAN_BUDGET_MS
+#define T_ACTION_MS          4000u
+#define T_VERIFY_MS           800u
+#define T_SHOWN_MS           1500u
+#define T_SCREEN_REPLY_MS     250u
+#define SCAN_RETRY_MAX       1u
+#define HOME_RETRY_MAX       1u
 
 /* ---------- 通信 ---------- */
 #include "protocol_config.h" /* Unique definitions now live in Config/. */

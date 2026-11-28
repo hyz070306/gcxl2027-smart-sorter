@@ -110,8 +110,9 @@ uint16_t link_send(link_t *lk, char src, const char *type,
     }
     if (slot == NULL) slot = &lk->req[0];    /* 满了就覆盖最早那条 */
 
+    /* 0 latches exhaustion. Never reuse a live camera's old request IDs. */
+    if (lk->next_seq == 0) return 0;
     uint16_t seq = lk->next_seq++;
-    if (lk->next_seq == 0) lk->next_seq = 1;
 
     int n = proto_build(slot->raw, sizeof(slot->raw), src, seq, type, fields, nf);
     if (n <= 0) return 0;

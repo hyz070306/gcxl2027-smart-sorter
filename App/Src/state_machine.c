@@ -8,14 +8,14 @@
  *   - 状态机内部没有任何阻塞等待，也不调用 HAL。
  */
 #include "state_machine.h"
-#include "display_model.h"
 #include <string.h>
 
 /* ---------------------------------------------------------------- 内部工具 */
 
 static const char *const STATE_NAMES[] = {
-    "BOOT", "HOME", "READY", "SCAN", "WAIT_RESULT", "PICK", "WAIT_VIEW",
-    "PLACE", "VERIFY", "DISPLAY", "SHOW", "NEXT", "FAULT", "DONE"
+    "BOOT", "HOME", "WAIT_VISION", "READY", "BEGIN", "SCAN", "WAIT_RESULT",
+    "RELEASE", "PICK", "PLACE", "VERIFY", "DISPLAY", "SHOW", "SHOWN",
+    "NEXT", "FAULT", "DONE"
 };
 
 const char *sm_state_name(sm_state_t st)
@@ -57,9 +57,7 @@ static uint8_t sm_elapsed(const sm_t *sm, uint32_t now, uint32_t limit)
     return (uint8_t)((uint32_t)(now - sm->st_ms) > limit);
 }
 
-/* Current SORT2 dictionary is A..F. Coordinates stay those of the original
- * pickup: a VIEW image may describe a different presentation plane. */
-static uint8_t sm_accept_box(sm_t *sm, const sm_input_t *in, uint32_t now)
+static uint8_t sm_accept_box(sm_t *sm, const vision_result_t *in)
 {
     if (in->mark < 'A' || in->mark > 'F') {
         sm->box_error = BOXMAP_BAD_CLASS;
@@ -68,7 +66,6 @@ static uint8_t sm_accept_box(sm_t *sm, const sm_input_t *in, uint32_t now)
                                      (uint8_t)(in->mark - 'A'), in->box);
     }
     if (sm->box_error != BOXMAP_ACCEPTED) {
-        sm_fail(sm, now, SM_ERR_BOX);
         return 0;
     }
     sm->box = in->box;
@@ -80,16 +77,16 @@ static uint8_t sm_accept_box(sm_t *sm, const sm_input_t *in, uint32_t now)
 static void sm_new_item(sm_t *sm, uint32_t now)
 {
     sm->retry_scan = 0;
-    sm->retry_verify = 0;
-    sm->need_view = 0;
-    sm->item_ok = 0;
     sm->counted = 0;
+    sm->done_issued = 0;
     sm->box_error = BOXMAP_ACCEPTED;
     sm->verify_result = 0;
     sm->box = 0;
     sm->mark = 0;
     sm->x10 = sm->y10 = sm->yaw10 = 0;
     sm->conf = 0;
+    sm->display_total = 0;
+    sm->release_fault = SM_ERR_NONE;
     sm->item_ms = now;
 }
 
@@ -115,11 +112,9 @@ void sm_start(sm_t *sm, uint32_t now_ms)
     sm->oid = 1;
     sm->success = 0;
     sm->placed = 0;
-    sm->skipped = 0;
-    sm->begin_sent = 0;
     sm->err = 0;
     sm_new_item(sm, now_ms);
-    sm_goto(sm, SM_SCAN, now_ms);
+    sm_goto(sm, SM_BEGIN, now_ms);
 }
 
 /* ---------------------------------------------------------------- 主 tick */
@@ -133,7 +128,7 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
     if (sm == NULL) return c;
 
     /* ---- 三层保护的前两层：只在比赛进行中生效 ---- */
-    if (sm->st >= SM_SCAN && sm->st <= SM_NEXT) {
+    if (sm->st >= SM_BEGIN && sm->st <= SM_NEXT) {
         if ((uint32_t)(now_ms - sm->last_act_ms) > IDLE_WATCHDOG_MS) {
             sm_fail(sm, now_ms, SM_ERR_IDLE);
         } else if ((uint32_t)(now_ms - sm->item_ms) > HARD_LIMIT_MS) {
@@ -167,38 +162,34 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
         }
         return c;
 
+    case SM_WAIT_VISION:
     case SM_READY:
-        return c;                       /* 等一键启动 */
+        return c;
 
-    case SM_SCAN:
-        if (!sm->begin_sent) {
-            sm->begin_sent = 1;
-            c.act = ACT_SEND_BEGIN;
-            c.job = sm->job;
-            sm_touch(sm, now_ms);
-            return c;
-        }
+    case SM_BEGIN:
         if (!sm->act_sent) {
             sm->act_sent = 1;
-            c.act = ACT_SEND_SCAN;
+            c.act = ACT_SEND_BEGIN;
             c.job = sm->job;
-            c.oid = sm->oid;
-            sm_touch(sm, now_ms);
-            sm_goto(sm, SM_WAIT_RESULT, now_ms);
-            return c;
         }
         return c;
 
+    case SM_SCAN:
+        c.act = ACT_SEND_SCAN;
+        c.job = sm->job;
+        c.oid = sm->oid;
+        sm_goto(sm, SM_WAIT_RESULT, now_ms);
+        return c;
+
     case SM_WAIT_RESULT:
-        if (sm_elapsed(sm, now_ms, T_RESULT_MS)) {
-            if (sm->retry_scan < SCAN_RETRY_MAX) {
-                sm->retry_scan++;
-                sm_goto(sm, SM_SCAN, now_ms);      /* 复拍：begin 不再发 */
-            } else {
-                sm->retry_scan = 0;
-                sm->skipped++;
-                sm_goto(sm, SM_NEXT, now_ms);      /* 放弃该件，继续下一件 */
-            }
+        return c; /* Transport timeout/retransmission is owned by vision_client. */
+
+    case SM_RELEASE:
+        if (!sm->act_sent) {
+            sm->act_sent = 1;
+            c.act = ACT_SEND_DONE_FAIL;
+            c.job = sm->job;
+            c.oid = sm->oid;
         }
         return c;
 
@@ -218,18 +209,6 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
         if (sm_elapsed(sm, now_ms, T_ACTION_MS)) sm_fail(sm, now_ms, SM_ERR_MOTION);
         return c;
 
-    case SM_WAIT_VIEW:
-        if (!sm->act_sent) {
-            sm->act_sent = 1;
-            c.act = ACT_SEND_VIEW;
-            c.job = sm->job;
-            c.oid = sm->oid;
-            sm_touch(sm, now_ms);
-            return c;
-        }
-        if (sm_elapsed(sm, now_ms, T_VIEW_MS)) sm_fail(sm, now_ms, SM_ERR_VIEW);
-        return c;
-
     case SM_PLACE:
         if (!sm->act_sent) {
             sm->act_sent = 1;
@@ -244,46 +223,24 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
         return c;
 
     case SM_VERIFY:
-        if (sm->counted) {
-            /* Already committed and DONE issued: re-entry cannot issue a new DONE. */
+        if (sm->done_issued) {
             sm_goto(sm, SM_DISPLAY, now_ms);
             return c;
         }
-        if (sm->verify_result == 1 && !sm->act_sent) {
-            sm->act_sent = 1;
-            sm->item_ok = 1;
+        if (sm->verify_result == 1 && sm->counted) {
+            sm->done_issued = 1;
             c.act = ACT_SEND_DONE_OK;
             c.job = sm->job;
             c.oid = sm->oid;
             c.box = sm->box;
-            if (!sm->counted) {
-                boxmap_commit(&sm->bm, sm->box);
-                sm->counted = 1;
-                sm->placed++;
-            }
-            sm_touch(sm, now_ms);
             sm_goto(sm, SM_DISPLAY, now_ms);
             return c;
         }
-        if (sm->verify_result == 2 && !sm->act_sent) {
-            sm->act_sent = 1;
-            sm->item_ok = 0;
-            c.act = ACT_SEND_DONE_FAIL;
-            c.job = sm->job;
-            c.oid = sm->oid;
-            c.box = sm->box;
-            sm_touch(sm, now_ms);
-            sm_goto(sm, SM_NEXT, now_ms);
-            return c;
-        }
-        if (sm_elapsed(sm, now_ms, T_VERIFY_MS)) {
-            /* Unknown physical outcome must not automatically drop again. */
+        if (sm->verify_result == 2 || sm_elapsed(sm, now_ms, T_VERIFY_MS))
             sm_fail(sm, now_ms, SM_ERR_VERIFY);
-        }
         return c;
 
     case SM_DISPLAY:
-        if (sm_elapsed(sm, now_ms, T_DISPLAY_MS)) sm_fail(sm, now_ms, SM_ERR_DISPLAY);
         return c;
 
     case SM_SHOW:
@@ -294,15 +251,23 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
             c.oid = sm->oid;
             c.total = sm->display_total;
             c.image_id = sm->image_id;
-            memcpy(c.name_hex, sm->name_hex, sizeof(c.name_hex));
+            memcpy(c.name, sm->name, sizeof(c.name));
             sm_touch(sm, now_ms);
             return c;
         }
         if (sm_elapsed(sm, now_ms, T_SHOWN_MS)) sm_fail(sm, now_ms, SM_ERR_SHOW);
         return c;
 
+    case SM_SHOWN:
+        if (!sm->act_sent) {
+            sm->act_sent = 1;
+            c.act = ACT_SEND_SHOWN;
+            c.job = sm->job;
+            c.oid = sm->oid;
+        }
+        return c;
+
     case SM_NEXT:
-        if (sm->item_ok) sm->success++;
         sm->oid++;
         sm_new_item(sm, now_ms);
         sm_goto(sm, SM_SCAN, now_ms);
@@ -325,72 +290,73 @@ sm_cmd_t sm_tick(sm_t *sm, uint32_t now_ms)
 
 /* ---------------------------------------------------------------- 事件 */
 
-void sm_on_result2(sm_t *sm, const sm_input_t *in, uint32_t now_ms)
+void sm_on_vision_ready(sm_t *sm, uint32_t now_ms)
 {
-    if (sm == NULL || in == NULL) return;
-    if (!sm_matches(sm, in->job, in->oid)) return;
-
-    if (sm->st == SM_WAIT_RESULT) {
-        sm_touch(sm, now_ms);
-
-        if (in->no_object) {                    /* 托盘空了 */
-            sm_goto(sm, SM_DONE, now_ms);
-            return;
-        }
-
-        sm->x10 = in->x10;
-        sm->y10 = in->y10;
-        sm->yaw10 = in->yaw10;
-        sm->conf = in->conf;
-        sm->mark = in->mark;
-
-        if (in->need_view) {                    /* 只允许抓起来复检 */
-            sm->need_view = 1;
-            sm->box = 0;
-            sm_goto(sm, SM_PICK, now_ms);
-            return;
-        }
-
-        if (!in->ok) {                          /* 低置信度/冲突：复拍 */
-            if (sm->retry_scan < SCAN_RETRY_MAX) {
-                sm->retry_scan++;
-                sm_goto(sm, SM_SCAN, now_ms);
-            } else {
-                sm->retry_scan = 0;
-                sm->skipped++;
-                sm_goto(sm, SM_NEXT, now_ms);
-            }
-            return;
-        }
-
-        if (!sm_accept_box(sm, in, now_ms)) return;
-        sm_goto(sm, SM_PICK, now_ms);
-        return;
-    }
-
-    if (sm->st == SM_WAIT_VIEW) {
-        sm_touch(sm, now_ms);
-        if (in->ok) {
-            if (!sm_accept_box(sm, in, now_ms)) return;
-            sm->need_view = 0;
-            sm_goto(sm, SM_PLACE, now_ms);
-        } else {
-            sm_fail(sm, now_ms, SM_ERR_VIEW);
-        }
-        return;
-    }
-    sm->rejected_events++;
+    if (!sm || (sm->st != SM_BOOT && sm->st != SM_HOME &&
+                sm->st != SM_WAIT_VISION)) return;
+    sm->vision_ready = 1;
+    if (sm->st == SM_WAIT_VISION) sm_goto(sm, SM_READY, now_ms);
 }
 
-void sm_on_display2(sm_t *sm, const sm_input_t *in, uint32_t now_ms)
+void sm_on_begin_ack(sm_t *sm, uint16_t job, uint32_t now_ms)
 {
-    if (sm == NULL || in == NULL) return;
-    if (!sm_matches(sm, in->job, in->oid)) return;
+    if (!sm) return;
+    if (sm->job != job || sm->st != SM_BEGIN || !sm->act_sent) {
+        sm->rejected_events++;
+        return;
+    }
+    /* Start the item budget at the first scan, not during BEGIN. */
+    sm->item_ms = now_ms;
+    sm_goto(sm, SM_SCAN, now_ms);
+}
+
+void sm_on_result2(sm_t *sm, const vision_result_t *in, uint32_t now_ms)
+{
+    if (!sm || !in || !sm_matches(sm, in->job, in->oid)) return;
+    if (sm->st != SM_WAIT_RESULT) { sm->rejected_events++; return; }
+
+    sm->vision_status = in->status;
+    if (in->status == VS_ROUND_COMPLETE) {
+        sm_fail(sm, now_ms, SM_ERR_COUNT);
+        return;
+    }
+    if (in->status != VS_OK || !sm_accept_box(sm, in)) {
+        uint8_t retry = (in->status == VS_LOW_CONF || in->status == VS_NO_SAFE_PICK)
+                        && sm->retry_scan < SCAN_RETRY_MAX;
+        sm->release_fault = retry ? SM_ERR_NONE :
+                            (in->status == VS_OK || in->status == VS_BOX_FULL)
+                            ? SM_ERR_BOX : SM_ERR_SCAN;
+        sm_goto(sm, SM_RELEASE, now_ms);
+        return;
+    }
+
+    sm->x10 = in->x10;
+    sm->y10 = in->y10;
+    sm->yaw10 = in->yaw10;
+    sm->conf = in->confidence;
+    sm_goto(sm, SM_PICK, now_ms);
+}
+
+void sm_on_released(sm_t *sm, uint16_t job, uint16_t oid, uint32_t now_ms)
+{
+    if (!sm || !sm_matches(sm, job, oid)) return;
+    if (sm->st != SM_RELEASE || !sm->act_sent) { sm->rejected_events++; return; }
+    if (sm->release_fault != SM_ERR_NONE) {
+        sm_fail(sm, now_ms, sm->release_fault);
+        return;
+    }
+    sm->retry_scan++;
+    sm->oid++;
+    sm_goto(sm, SM_SCAN, now_ms);
+}
+
+void sm_on_display2(sm_t *sm, const vision_display_t *in, uint32_t now_ms)
+{
+    if (!sm || !in || !sm_matches(sm, in->job, in->oid)) return;
     if (sm->st != SM_DISPLAY) { sm->rejected_events++; return; }
-    display_item_t model;
     if (in->box != sm->box || in->total != sm->placed ||
-        memchr(in->name_hex, '\0', sizeof(in->name_hex)) == NULL ||
-        !display_model_fill(&model, in, in->total)) {
+        in->image_id < 2 || in->name_utf8[0] == '\0' ||
+        !memchr(in->name_utf8, '\0', sizeof(in->name_utf8))) {
         sm->rejected_events++;
         sm_fail(sm, now_ms, SM_ERR_DISPLAY);
         return;
@@ -398,9 +364,7 @@ void sm_on_display2(sm_t *sm, const sm_input_t *in, uint32_t now_ms)
 
     sm->display_total = in->total;
     sm->image_id = in->image_id;
-    memcpy(sm->name_hex, in->name_hex, sizeof(sm->name_hex));
-
-    sm_touch(sm, now_ms);
+    memcpy(sm->name, in->name_utf8, sizeof(sm->name));
     sm_goto(sm, SM_SHOW, now_ms);
 }
 
@@ -417,10 +381,10 @@ void sm_on_motion_done(sm_t *sm, uint16_t job, uint16_t oid,
 
     switch (sm->st) {
     case SM_HOME:
-        sm_goto(sm, SM_READY, now_ms);
+        sm_goto(sm, sm->vision_ready ? SM_READY : SM_WAIT_VISION, now_ms);
         break;
     case SM_PICK:
-        sm_goto(sm, sm->need_view ? SM_WAIT_VIEW : SM_PLACE, now_ms);
+        sm_goto(sm, SM_PLACE, now_ms);
         break;
     case SM_PLACE:
         sm_goto(sm, SM_VERIFY, now_ms);
@@ -435,11 +399,16 @@ void sm_on_verify(sm_t *sm, uint16_t job, uint16_t oid,
 {
     if (sm == NULL) return;
     if (!sm_matches(sm, job, oid)) return;
-    if (sm->st != SM_VERIFY || sm->verify_result != 0) {
+    if (sm->st != SM_VERIFY || sm->verify_result != 0 || sm->counted) {
         sm->rejected_events++; return;
     }
     sm->verify_result = in_box_ok ? 1u : 2u;
-    sm->st_ms = now_ms;
+    if (in_box_ok) {
+        boxmap_commit(&sm->bm, sm->box);
+        sm->counted = 1;
+        sm->placed++;
+    }
+    sm_touch(sm, now_ms);
 }
 
 void sm_on_shown(sm_t *sm, uint16_t job, uint16_t oid, uint32_t now_ms)
@@ -447,13 +416,19 @@ void sm_on_shown(sm_t *sm, uint16_t job, uint16_t oid, uint32_t now_ms)
     if (sm == NULL) return;
     if (!sm_matches(sm, job, oid)) return;
     if (sm->st != SM_SHOW || !sm->act_sent) { sm->rejected_events++; return; }
-    sm_touch(sm, now_ms);
-    sm_goto(sm, SM_NEXT, now_ms);
+    sm_goto(sm, SM_SHOWN, now_ms);
+}
+
+void sm_on_shown_ack(sm_t *sm, uint16_t job, uint16_t oid, uint32_t now_ms)
+{
+    if (!sm || !sm_matches(sm, job, oid)) return;
+    if (sm->st != SM_SHOWN || !sm->act_sent) { sm->rejected_events++; return; }
+    sm->success++;
+    sm_goto(sm, sm->success == SORT2_ROUND_ITEMS ? SM_DONE : SM_NEXT, now_ms);
 }
 
 void sm_on_error(sm_t *sm, uint8_t reason, uint32_t now_ms)
 {
-    if (sm == NULL) return;
-    sm->err = reason;
+    if (sm == NULL || sm->st == SM_FAULT || sm->st == SM_DONE) return;
     sm_fail(sm, now_ms, reason);
 }

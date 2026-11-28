@@ -49,6 +49,7 @@ static void notify(vision_client_t *v, vision_evt_t type)
     vision_event_t e;
     memset(&e, 0, sizeof(e));
     e.type = type;
+    e.job = v->job; e.oid = v->oid;
     (void)push(v, &e);
 }
 static int available(const vision_client_t *v)
@@ -135,7 +136,10 @@ static int parse_result(const proto_frame_t *f, vision_result_t *r)
 {
     static const char *const names[] = {
         "OK","NEED_VIEW","NO_OBJECT","LOW_CONF","CONFLICT","BOX_FULL",
-        "UNCALIBRATED","OUT_OF_RANGE"
+        "UNCALIBRATED","OUT_OF_RANGE","NO_SAFE_PICK","SCAN_TIMEOUT",
+        "SEG_MODEL_REQUIRED","CLASS_ROUTES_REQUIRED","PICK_SETUP_REQUIRED",
+        "BACKGROUND_REQUIRED","BAD_SEG_MASK","BAD_SEG_INPUT_FORMAT",
+        "BAD_CALIBRATION","BAD_FRAME","ROUND_COMPLETE"
     };
     int32_t box,x,y,yaw,conf;
     unsigned status;
@@ -161,9 +165,14 @@ static void on_frame(const proto_frame_t *f, void *user)
     vision_client_t *v = user;
     if (f->src != 'M') { v->rejected_frames++; return; }
     if (f->id == MSG_HELLO) {
-        if (f->nf != 2 || strcmp(f->f[0],"SORT2") || strcmp(f->f[1],"2.0.0")) {
+        int identity_ok = f->nf == 2 && !strcmp(f->f[0],"SORT2");
+#if VISION_ALLOW_BENCH
+        identity_ok = identity_ok || (f->nf == 2 && !strcmp(f->f[0],"SORT2-BENCH"));
+#endif
+        if (!identity_ok || strcmp(f->f[1],SORT2_VERSION)) {
             fail(v,VE_PROTOCOL); return;
         }
+        v->hello_valid=1;
         if (v->state != OFF && v->state != BOOT_WAIT && v->state != UNKNOWN)
             fail(v,VE_RESTARTED);
         return;
@@ -179,16 +188,10 @@ static void on_frame(const proto_frame_t *f, void *user)
         else v->rejected_frames++;
         return;
     }
-    if (f->id == MSG_READY && f->nf == 1 && !strcmp(f->f[0],"IDLE")) {
-        if (v->state == BOOT_WAIT) {
-            release(v); v->state=READY; notify(v,VISION_EVT_READY);
-        } else if (v->state == SHOWN_WAIT) {
-            release(v); v->state=BEGUN; v->deadline_enabled=0;
-            notify(v,VISION_EVT_SHOWN_READY);
-        }
-        return;
-    }
     if (f->id == MSG_ACK) {
+        if (v->state == BOOT_WAIT && v->hello_valid && ack(v,f,"SYNC")) {
+            release(v); v->state=READY; notify(v,VISION_EVT_READY); return;
+        }
         if (v->state == BEGIN_WAIT && ack(v,f,"BEGIN")) {
             release(v); v->state=BEGUN; v->total=0; v->last_oid=0;
             notify(v,VISION_EVT_BEGIN_ACK); return;
@@ -196,6 +199,10 @@ static void on_frame(const proto_frame_t *f, void *user)
         if (v->state == RELEASE_WAIT && ack(v,f,"RELEASED")) {
             release(v); v->state=BEGUN; v->deadline_enabled=0;
             notify(v,VISION_EVT_RELEASED); return;
+        }
+        if (v->state == SHOWN_WAIT && ack(v,f,"SHOWN")) {
+            release(v); v->state=BEGUN; v->deadline_enabled=0;
+            notify(v,VISION_EVT_SHOWN_ACK); return;
         }
         if (v->state == ABORT_WAIT && ack(v,f,"ABORTED")) {
             release(v); v->state=ENDED; v->deadline_enabled=0;
@@ -209,11 +216,15 @@ static void on_frame(const proto_frame_t *f, void *user)
         memset(&e,0,sizeof(e));
         if (!matches(v,f)) return;
         if (!parse_result(f,&e.result)) { fail(v,VE_PROTOCOL); return; }
+        e.job=v->job; e.oid=v->oid;
         e.type=VISION_EVT_RESULT; e.result.job=v->job; e.result.oid=v->oid;
         v->result=e.result;
         /* A held object after VIEW must never unlock a new top-view SCAN. */
         uint8_t old = v->state;
-        if (e.result.status == VS_OK) v->state=RESULT_OK;
+        if (e.result.status == VS_OK) {
+            if (passed(v->now,v->phase_deadline)) { fail(v,VE_BUDGET); return; }
+            v->state=RESULT_OK;
+        }
         else if (e.result.status == VS_NEED_VIEW) v->state=RESULT_VIEW;
         else if (old == SCAN_WAIT && (e.result.status == VS_LOW_CONF ||
                                      e.result.status == VS_NO_OBJECT)) v->state=RESULT_FREE;
@@ -227,10 +238,11 @@ static void on_frame(const proto_frame_t *f, void *user)
         memset(&e,0,sizeof(e));
         if (!matches(v,f)) return;
         if (f->nf != 6 || !getnum(f,2,1,6,&box) || box != v->result.box ||
-            !getnum(f,3,1,255,&img) || !getnum(f,4,1,24,&total) ||
+            !getnum(f,3,2,255,&img) || !getnum(f,4,1,24,&total) ||
             total != (int32_t)v->total+1 || !name_decode(f->f[5],e.display.name_utf8)) {
             fail(v,VE_PROTOCOL); return;
         }
+        e.job=v->job; e.oid=v->oid;
         e.type=VISION_EVT_DISPLAY; e.display.job=v->job; e.display.oid=v->oid;
         e.display.box=(uint8_t)box; e.display.image_id=(uint8_t)img;
         e.display.total=(uint16_t)total; v->total=(uint16_t)total;
@@ -242,6 +254,9 @@ static void check_deadline(vision_client_t *v, uint32_t now)
 {
     v->now=now;
     if (v->deadline_enabled && passed(now,v->item_deadline)) fail(v,VE_BUDGET);
+    if (v->state == RESULT_OK && passed(now,v->phase_deadline)) fail(v,VE_BUDGET);
+    if ((v->state == DONE_WAIT || v->state == DISPLAY_READY) &&
+        passed(now,v->phase_deadline)) fail(v,VE_BUDGET);
 }
 static int send_cmd(vision_client_t *v, const char *type, const char *const *f,
                     uint8_t nf, uint8_t state, uint32_t wait, uint32_t now)
@@ -284,8 +299,9 @@ void vision_client_reset(vision_client_t *v)
 int vision_boot(vision_client_t *v, uint32_t now)
 {
     if (!available(v) || v->state != OFF) return 0;
-    int ok=send_cmd(v,"PING",NULL,0,BOOT_WAIT,v->config.boot_ms,now);
-    v->retry_left=0; /* No assumption that PING triggers READY. */
+    v->hello_valid=0;
+    int ok=send_cmd(v,"SYNC",NULL,0,BOOT_WAIT,v->config.boot_ms,now);
+    /* SYNC is accepted only before the peer has ever begun a round. */
     return ok;
 }
 int vision_begin(vision_client_t *v, uint16_t job, uint32_t now)
@@ -306,8 +322,11 @@ int vision_scan(vision_client_t *v, uint16_t job, uint16_t oid,
     char j[8],o[8];
     snprintf(j,sizeof(j),"%u",(unsigned)job);
     snprintf(o,sizeof(o),"%u",(unsigned)oid);
-    const char *f[]={j,o,"2500"};
+    char budget[8];
+    snprintf(budget,sizeof(budget),"%u",SORT2_SCAN_BUDGET_MS);
+    const char *f[]={j,o,budget};
     v->oid=oid; v->last_oid=oid; v->deadline_enabled=1; v->item_deadline=deadline;
+    v->phase_deadline=now+SORT2_PICK_WINDOW_MS;
     return send_cmd(v,"SCAN",f,3,SCAN_WAIT,v->config.scan_ms,now);
 }
 static int item_allowed(vision_client_t *v, uint16_t job, uint16_t oid, uint32_t now)
@@ -318,19 +337,25 @@ static int item_allowed(vision_client_t *v, uint16_t job, uint16_t oid, uint32_t
 }
 int vision_view(vision_client_t *v, uint16_t job, uint16_t oid, uint32_t now)
 {
-    if (!item_allowed(v,job,oid,now) || v->state != RESULT_VIEW) return 0;
-    char j[8],o[8]; snprintf(j,sizeof(j),"%u",(unsigned)job);
-    snprintf(o,sizeof(o),"%u",(unsigned)oid); const char *f[]={j,o};
-    return send_cmd(v,"VIEW",f,2,VIEW_WAIT,v->config.view_ms,now);
+    /* SORT2 2.2.2 has no post-pick VIEW path. Never emit an unsupported request. */
+    (void)v; (void)job; (void)oid; (void)now;
+    return 0;
 }
 int vision_done(vision_client_t *v, uint16_t job, uint16_t oid,
                 uint8_t box, int ok, uint32_t now)
 {
-    if (!item_allowed(v,job,oid,now) || v->state != RESULT_OK ||
-        box != v->result.box) return 0;
+    if (!item_allowed(v,job,oid,now)) return 0;
+    if (ok) {
+        if (v->state != RESULT_OK || box != v->result.box) return 0;
+    } else {
+        if (v->state != RESULT_OK && v->state != RESULT_FREE &&
+            v->state != RESULT_BLOCK && v->state != RESULT_VIEW) return 0;
+        if (box != 0 && box != v->result.box) return 0;
+    }
     char j[8],o[8],b[8]; snprintf(j,sizeof(j),"%u",(unsigned)job);
     snprintf(o,sizeof(o),"%u",(unsigned)oid); snprintf(b,sizeof(b),"%u",(unsigned)box);
     const char *f[]={j,o,b,ok ? "OK":"FAIL"};
+    if (ok) v->phase_deadline=now+SORT2_SCREEN_WINDOW_MS;
     return send_cmd(v,"DONE",f,4,ok ? DONE_WAIT:RELEASE_WAIT,v->config.done_ms,now);
 }
 int vision_shown(vision_client_t *v, uint16_t job, uint16_t oid, uint32_t now)
@@ -386,6 +411,14 @@ int vision_poll(vision_client_t *v, uint32_t now, vision_event_t *e)
 vision_err_t vision_error(const vision_client_t *v)
 {
     return v ? v->error : VE_PROTOCOL;
+}
+void vision_stop(vision_client_t *v)
+{
+    if (!v) return;
+    release(v);
+    v->state = UNKNOWN;
+    v->deadline_enabled = 0;
+    v->qhead = v->qtail = v->qcount = v->latched_error = 0;
 }
 int vision_is_busy(const vision_client_t *v)
 {

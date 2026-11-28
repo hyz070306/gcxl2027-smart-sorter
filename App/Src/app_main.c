@@ -2,13 +2,14 @@
  * @file  app_main.c
  * @brief 应用入口：把"串口字节流 / 状态机 / 机构动作 / 屏显"接起来
  *
- * 这一层是唯一同时认识 link、state_machine 和 bsp 的地方。
+ * 这一层是唯一同时认识 vision_client、state_machine 和 bsp 的地方。
  * 它不含业务判断，只做搬运和翻译。
  */
 #include "app_main.h"
 #include "app_config.h"
 #include "protocol.h"
-#include "link.h"
+#include "vision_client.h"
+#include "machine_config.h"
 #include "state_machine.h"
 #include "display_model.h"
 #include "screen_client.h"
@@ -25,10 +26,14 @@
 #include <string.h>
 #include <stdio.h>
 
+#if VISION_ALLOW_BENCH && !BSP_STUB_MOTION
+#error "SORT2-BENCH requires simulated motion"
+#endif
+
 /* ---------------------------------------------------------------- 内部状态 */
 
 static sm_t      g_sm;
-static link_t    g_link;
+static vision_client_t g_vision;
 static uint32_t  g_last_poll;
 static display_item_t g_disp;
 #if !BSP_STUB_SCREEN
@@ -44,7 +49,6 @@ static struct {
     uint16_t job, oid;
     uint8_t pending, saw_low, triggered;
 } g_drop;
-static uint16_t g_request_seq;
 
 static void motion_context(const sm_cmd_t *c, sm_state_t phase)
 {
@@ -52,29 +56,31 @@ static void motion_context(const sm_cmd_t *c, sm_state_t phase)
     g_motion.phase = phase; g_motion.pending = 1;
 }
 
-#if BSP_STUB_MOTION
-/* 联调后门：视觉口收到裸命令 "START\n" 等效于一键启动按键。
- * 在喂给 link 层之前先扫一遍原始字节，命中就抽掉，不影响协议帧。 */
+#if VISION_ALLOW_BENCH
+/* 台架启动指令：视觉口收到裸命令 "START\n" 等效于一键启动按键。
+ * 保留物理按键，也可在明确启用台架身份时由串口工具发送。 */
 static void scan_inject_start(const uint8_t *buf, uint16_t n)
 {
     static char acc[8];
     static uint16_t fill;
+    static uint8_t overflow;
     for (uint16_t i = 0; i < n; i++) {
         char c = (char)buf[i];
         if (c == '\n' || c == '\r') {
-            if (fill == 5 && memcmp(acc, "START", 5) == 0) {
+            if (!overflow && fill == 5 && memcmp(acc, "START", 5) == 0) {
                 bsp_sensor_inject_start();
 #if BSP_BENCH_MIRROR
                 printf("[INJECT] start\r\n");
 #endif
             }
             fill = 0;
+            overflow = 0;
             continue;
         }
         if (fill < sizeof(acc)) {
             acc[fill++] = c;
         } else {
-            fill = 0;   /* 超长行作废 */
+            overflow = 1;
         }
     }
 }
@@ -92,7 +98,7 @@ static int vision_write(const uint8_t *buf, uint16_t len, void *user)
     return bsp_uart_write(bsp_uart_vision(), buf, len);
 }
 
-static const link_io_t g_vision_io = { vision_write, NULL };
+static const comm_io_t g_vision_io = { vision_write, NULL };
 
 #if !BSP_STUB_SCREEN
 static int screen_write(const uint8_t *bytes, uint16_t length, void *user)
@@ -116,94 +122,31 @@ static void app_screen_poll(void)
 }
 #endif
 
-/* ---------------------------------------------------------------- 帧分发 */
-
-static void app_on_frame(const proto_frame_t *fr, void *user);
-
-/* ---------------------------------------------------------------- 工具 */
-
-static int field_u16(const proto_frame_t *fr, uint8_t idx, uint16_t *out)
-{
-    if (idx >= fr->nf) return -1;
-    const char *p = fr->f[idx];
-    uint32_t v = 0;
-    if (*p == '\0') return -1;
-    while (*p) {
-        if (*p < '0' || *p > '9') return -1;
-        v = v * 10u + (uint32_t)(*p - '0');
-        if (v > 65535u) return -1;
-        p++;
-    }
-    *out = (uint16_t)v;
-    return 0;
-}
-
-static int field_i16(const proto_frame_t *fr, uint8_t idx, int16_t *out)
-{
-    if (idx >= fr->nf) return -1;
-    const char *p = fr->f[idx];
-    int neg = 0;
-    if (*p == '-') { neg = 1; p++; }
-    if (*p == '\0') return -1;
-    int32_t v = 0;
-    while (*p) {
-        if (*p < '0' || *p > '9') return -1;
-        v = v * 10 + (*p - '0');
-        if (v > (neg ? 32768 : 32767)) return -1;
-        p++;
-    }
-    *out = (int16_t)(neg ? -v : v);
-    return 0;
-}
-
 /* ---------------------------------------------------------------- 动作执行 */
 
 static void app_exec(const sm_cmd_t *c)
 {
     switch (c->act) {
 
-    case ACT_SEND_BEGIN: {
-        char job[8];
-        snprintf(job, sizeof(job), "%u", (unsigned)c->job);
-        const char *f[] = { job };
-        g_request_seq = link_send(&g_link, 'C', "BEGIN", f, 1);
+    case ACT_SEND_BEGIN:
+        if (!vision_begin(&g_vision, c->job, bsp_now_ms()))
+            sm_on_error(&g_sm, SM_ERR_VISION, bsp_now_ms());
         break;
-    }
-    case ACT_SEND_SCAN: {
-        char job[8], oid[8], tmo[8];
-        snprintf(job, sizeof(job), "%u", (unsigned)c->job);
-        snprintf(oid, sizeof(oid), "%u", (unsigned)c->oid);
-        snprintf(tmo, sizeof(tmo), "%u", (unsigned)T_SCAN_TIMEOUT_MS);   /* 线上字段=2500，不再误发内部时限 */
-        const char *f[] = { job, oid, tmo };
-        g_request_seq = link_send(&g_link, 'C', "SCAN", f, 3);
+    case ACT_SEND_SCAN:
+        if (!vision_scan(&g_vision, c->job, c->oid,
+                         g_sm.item_ms + HARD_LIMIT_MS, bsp_now_ms()))
+            sm_on_error(&g_sm, SM_ERR_VISION, bsp_now_ms());
         break;
-    }
-    case ACT_SEND_VIEW: {
-        char job[8], oid[8];
-        snprintf(job, sizeof(job), "%u", (unsigned)c->job);
-        snprintf(oid, sizeof(oid), "%u", (unsigned)c->oid);
-        const char *f[] = { job, oid };
-        g_request_seq = link_send(&g_link, 'C', "VIEW", f, 2);
-        break;
-    }
     case ACT_SEND_DONE_OK:
-    case ACT_SEND_DONE_FAIL: {
-        char job[8], oid[8], box[8];
-        snprintf(job, sizeof(job), "%u", (unsigned)c->job);
-        snprintf(oid, sizeof(oid), "%u", (unsigned)c->oid);
-        snprintf(box, sizeof(box), "%u", (unsigned)c->box);
-        const char *f[] = { job, oid, box, (c->act == ACT_SEND_DONE_OK) ? "OK" : "FAIL" };
-        g_request_seq = link_send(&g_link, 'C', "DONE", f, 4);
+    case ACT_SEND_DONE_FAIL:
+        if (!vision_done(&g_vision, c->job, c->oid, c->box,
+                         c->act == ACT_SEND_DONE_OK, bsp_now_ms()))
+            sm_on_error(&g_sm, SM_ERR_VISION, bsp_now_ms());
         break;
-    }
-    case ACT_SEND_SHOWN: {
-        char job[8], oid[8];
-        snprintf(job, sizeof(job), "%u", (unsigned)c->job);
-        snprintf(oid, sizeof(oid), "%u", (unsigned)c->oid);
-        const char *f[] = { job, oid };
-        (void)link_send(&g_link, 'C', "SHOWN", f, 2);
+    case ACT_SEND_SHOWN:
+        if (!vision_shown(&g_vision, c->job, c->oid, bsp_now_ms()))
+            sm_on_error(&g_sm, SM_ERR_VISION, bsp_now_ms());
         break;
-    }
 
     case ACT_MOTION_HOME:
         motion_context(c, SM_HOME);
@@ -228,6 +171,7 @@ static void app_exec(const sm_cmd_t *c)
         break;
 
     case ACT_MOTION_SAFE:
+        vision_stop(&g_vision);
         g_motion.pending = g_drop.pending = 0;
         /* Cancel the motion scheduler too: otherwise a pending MV_DROP can
          * open the claw on a later tick after the motors have been stopped. */
@@ -240,15 +184,10 @@ static void app_exec(const sm_cmd_t *c)
         break;
 
     case ACT_DISPLAY_SHOW: {
-        /* 先把四项整理成模型，再下发到屏 */
-        sm_input_t din;
-        memset(&din, 0, sizeof(din));
-        din.total    = c->total;
-        din.image_id = c->image_id;
-        memcpy(din.name_hex, c->name_hex, sizeof(din.name_hex));
-
-        /* 序号用成功总数（跳过的 oid 不占序号，避免屏上跳号被扣分） */
-        if (display_model_fill(&g_disp, &din, din.total)) {
+        vision_display_t display = {.total = c->total, .image_id = c->image_id};
+        memcpy(display.name_utf8, c->name, sizeof(display.name_utf8));
+        /* 只给已确认入盒的货物编号。 */
+        if (display_model_fill(&g_disp, &display, display.total)) {
 #if BSP_BENCH_MIRROR
             char line[96];
             if (display_format_line(&g_disp, line, sizeof(line)) > 0) {
@@ -285,90 +224,59 @@ static void app_exec(const sm_cmd_t *c)
     }
 }
 
-/* ---------------------------------------------------------------- 帧回调 */
-
-static void app_on_frame(const proto_frame_t *fr, void *user)
+/* Calibrated travel is a hardware prerequisite. A missing envelope cannot
+ * authorize real motion. Simulation uses the protocol's numeric bounds. */
+static int pickup_in_range(const vision_result_t *result)
 {
-    (void)user;
-    uint32_t now = bsp_now_ms();
-    sm_state_t before = g_sm.st;
-    sm_input_t in;
+#if BSP_STUB_MOTION
+    (void)result;
+    return 1;
+#elif defined(SORT_PICK_X_MIN) && defined(SORT_PICK_X_MAX) && \
+      defined(SORT_PICK_Y_MIN) && defined(SORT_PICK_Y_MAX)
+    return result->x10 >= SORT_PICK_X_MIN && result->x10 <= SORT_PICK_X_MAX &&
+           result->y10 >= SORT_PICK_Y_MIN && result->y10 <= SORT_PICK_Y_MAX;
+#else
+    (void)result;
+    return 0;
+#endif
+}
 
-    memset(&in, 0, sizeof(in));
-
-    if (fr->id == MSG_RESULT2 || fr->id == MSG_DISPLAY2) {
-        if (field_u16(fr, 0, &in.job) || field_u16(fr, 1, &in.oid) ||
-            in.job == 0 || in.oid == 0) {
-            g_sm.rejected_events++; return;
+static void app_vision_poll(uint32_t now)
+{
+    vision_event_t event;
+    while (vision_poll(&g_vision, now, &event)) {
+        switch (event.type) {
+        case VISION_EVT_READY:
+            sm_on_vision_ready(&g_sm, now);
+            break;
+        case VISION_EVT_BEGIN_ACK:
+            sm_on_begin_ack(&g_sm, event.job, now);
+            break;
+        case VISION_EVT_RESULT:
+            if (event.result.status == VS_OK && !pickup_in_range(&event.result))
+                event.result.status = VS_OUT_OF_RANGE;
+            sm_on_result2(&g_sm, &event.result, now);
+            break;
+        case VISION_EVT_DISPLAY:
+            sm_on_display2(&g_sm, &event.display, now);
+            break;
+        case VISION_EVT_RELEASED:
+            sm_on_released(&g_sm, event.job, event.oid, now);
+            break;
+        case VISION_EVT_SHOWN_ACK:
+            sm_on_shown_ack(&g_sm, event.job, event.oid, now);
+            break;
+        case VISION_EVT_ERROR:
+            sm_on_error(&g_sm, g_sm.st == SM_DISPLAY ? SM_ERR_DISPLAY :
+                               SM_ERR_VISION, now);
+            break;
+        default:
+            break;
         }
-        if (in.job != g_sm.job || in.oid != g_sm.oid) {
-            g_sm.rejected_events++; return;
+        if (g_sm.st == SM_FAULT || g_sm.st == SM_DONE) {
+            vision_stop(&g_vision);
+            break;
         }
-    }
-
-    switch (fr->id) {
-
-    case MSG_RESULT2:
-        /* RESULT2,job,oid,status,box,mark,x10,y10,yaw10,confidence */
-        if (fr->nf != 9) { g_sm.rejected_events++; return; }
-        in.ok        = (uint8_t)(strcmp(fr->f[2], "OK") == 0);
-        in.need_view = (uint8_t)(strcmp(fr->f[2], "NEED_VIEW") == 0);
-        in.no_object = (uint8_t)(strcmp(fr->f[2], "NO_OBJECT") == 0);
-        if (!in.ok && !in.need_view && !in.no_object &&
-            strcmp(fr->f[2], "LOW_CONF") && strcmp(fr->f[2], "CONFLICT") &&
-            strcmp(fr->f[2], "BOX_FULL") && strcmp(fr->f[2], "UNCALIBRATED") &&
-            strcmp(fr->f[2], "OUT_OF_RANGE")) {
-            g_sm.rejected_events++; return;
-        }
-
-        uint16_t u16 = 0;
-        if (field_u16(fr, 3, &u16) || u16 > 255 ||
-            field_i16(fr, 5, &in.x10) || field_i16(fr, 6, &in.y10) ||
-            field_i16(fr, 7, &in.yaw10) || field_u16(fr, 8, &in.conf) ||
-            in.conf > 1000 || strlen(fr->f[4]) != 1) {
-            g_sm.rejected_events++; return;
-        }
-        in.box  = (uint8_t)u16;
-        in.mark = (uint8_t)fr->f[4][0];
-        sm_on_result2(&g_sm, &in, now);
-        if ((before == SM_WAIT_RESULT || before == SM_WAIT_VIEW) &&
-            g_sm.st != before) g_request_seq = 0;
-        break;
-
-    case MSG_DISPLAY2:
-        /* DISPLAY2,job,oid,box,image_id,total,name_utf8_hex */
-        if (fr->nf != 6) { g_sm.rejected_events++; return; }
-        uint16_t u16d = 0, box = 0;
-        if (field_u16(fr, 2, &box) || box > 255 ||
-            field_u16(fr, 3, &u16d) || u16d > 255 ||
-            field_u16(fr, 4, &in.total)) {
-            g_sm.rejected_events++; return;
-        }
-        in.box = (uint8_t)box; in.image_id = (uint8_t)u16d;
-        memcpy(in.name_hex, fr->f[5], sizeof(in.name_hex));
-        sm_on_display2(&g_sm, &in, now);
-        if (before == SM_DISPLAY && g_sm.st != before) g_request_seq = 0;
-        break;
-
-    case MSG_ERROR:
-        /* ERROR,seq,reason —— 具体原因码由双方约定，这里统一进故障 */
-        {
-            uint16_t echo;
-            if (fr->nf != 2 || field_u16(fr, 0, &echo) ||
-                !g_request_seq || echo != g_request_seq) {
-                g_sm.rejected_events++; return;
-            }
-            sm_on_error(&g_sm, SM_ERR_VIEW, now);
-        }
-        break;
-
-    case MSG_HELLO:
-    case MSG_READY:
-    case MSG_ACK:
-    case MSG_HB:
-    case MSG_PONG:
-    default:
-        break;      /* 心跳/握手暂不改变状态机，留给调试日志 */
     }
 }
 
@@ -385,11 +293,10 @@ void app_init(void)
     bsp_light_init();
     bsp_motion_init();
 
-    link_init(&g_link, &g_vision_io, app_on_frame, NULL);
+    vision_client_init(&g_vision, &g_vision_io, NULL);
     sm_init(&g_sm);
     memset(&g_motion, 0, sizeof(g_motion));
     memset(&g_drop, 0, sizeof(g_drop));
-    g_request_seq = 0;
     display_model_init(&g_disp);
 #if !BSP_STUB_SCREEN
     screen_init(&g_screen, (comm_io_t){screen_write, NULL});
@@ -400,11 +307,12 @@ void app_init(void)
 #if BSP_BENCH_MIRROR
     printf("SmartSorter %s  proto selftest = %s (%d)\r\n",
            APP_VERSION, (rc == 0) ? "PASS" : "FAIL", rc);
-#else
-    (void)rc;   /* 真屏模式下 UART5 不能再打印；自检结果留给调试器观察 */
 #endif
-
     g_last_poll = bsp_now_ms();
+    if (rc != 0)
+        sm_on_error(&g_sm, SM_ERR_BOOT, g_last_poll);
+    else if (!vision_boot(&g_vision, g_last_poll))
+        sm_on_error(&g_sm, SM_ERR_VISION, g_last_poll);
 }
 
 void app_poll(void)
@@ -423,11 +331,14 @@ void app_poll(void)
     }
 #endif
     while ((n = bsp_uart_read(bsp_uart_vision(), buf, sizeof(buf))) > 0) {
-#if BSP_STUB_MOTION
+#if VISION_ALLOW_BENCH
         scan_inject_start(buf, n);
 #endif
-        link_feed(&g_link, buf, n);
+        if (g_sm.st != SM_FAULT && g_sm.st != SM_DONE)
+            vision_feed(&g_vision, buf, n, now);
     }
+    if (g_sm.st != SM_FAULT && g_sm.st != SM_DONE)
+        app_vision_poll(now);
 
     /* 2) 一键启动（只在 READY 时有效，且要求电池不低压） */
     if (bsp_sensor_start_pressed() && bsp_sensor_batt_ok()) {

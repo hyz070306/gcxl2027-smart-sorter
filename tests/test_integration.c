@@ -12,7 +12,7 @@
 #include "display_model.h"
 #include <string.h>
 
-/* 与 app_main.c 的字段提取保持同一套数字解析（复刻，不 include 私有函数） */
+/* Parse the historical protocol examples to check their full field width. */
 static int to_u16(const char *p, uint16_t *out)
 {
     uint32_t v = 0;
@@ -43,16 +43,17 @@ int test_integration(void)
         CHECK_EQ(fr.nf, 6);
         CHECK_EQ((int)strlen(fr.f[5]), 32);            /* 完整 32 字符，未被截断 */
 
-        /* 走 app_main 的同款提取逻辑 */
-        sm_input_t in;
+        /* Check the legacy payload before passing display data to the model. */
+        vision_display_t in;
         memset(&in, 0, sizeof(in));
         uint16_t v = 0;
         CHECK_EQ(to_u16(fr.f[3], &v), 0); in.image_id = (uint8_t)v;
         CHECK_EQ(to_u16(fr.f[4], &v), 0); in.total = v;
-        strncpy(in.name_hex, fr.f[5], sizeof(in.name_hex) - 1);
+        CHECK(display_hex_to_utf8(fr.f[5], in.name_utf8, sizeof(in.name_utf8)) > 0);
 
         CHECK_EQ(in.total, 1);
         CHECK_EQ(in.image_id, 1);
+        in.image_id = 2; /* X5 reserves 1 for the waiting image. */
 
         display_item_t it;
         display_model_init(&it);
@@ -94,7 +95,7 @@ int test_integration(void)
             char payload[176];
             snprintf(payload, sizeof(payload),
                      "V1,M,0010,DISPLAY2,1,%d,1,%d,%d,%s",
-                     i + 1, i + 1, i + 1, hexes[i]);
+                     i + 1, i + 2, i + 1, hexes[i]);
             uint16_t crc = proto_crc16((const uint8_t *)payload, (uint32_t)strlen(payload));
 
             char line[192];
@@ -103,12 +104,12 @@ int test_integration(void)
             proto_frame_t fr;
             CHECK_EQ(proto_parse(line, &fr), PROTO_OK);
 
-            sm_input_t in;
+            vision_display_t in;
             memset(&in, 0, sizeof(in));
             uint16_t v = 0;
             CHECK_EQ(to_u16(fr.f[3], &v), 0); in.image_id = (uint8_t)v;
             CHECK_EQ(to_u16(fr.f[4], &v), 0); in.total = v;
-            strncpy(in.name_hex, fr.f[5], sizeof(in.name_hex) - 1);
+            CHECK(display_hex_to_utf8(fr.f[5], in.name_utf8, sizeof(in.name_utf8)) > 0);
 
             display_item_t it;
             display_model_init(&it);

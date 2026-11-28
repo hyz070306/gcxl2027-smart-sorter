@@ -25,6 +25,11 @@ set(CMAKE_PROJECT_NAME SmartSorter_F407)
 set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
 
 # Core project settings
+option(SORT2_BENCH "Accept the SORT2-BENCH peer with simulated motion" OFF)
+if(SORT2_BENCH)
+    add_compile_definitions(VISION_ALLOW_BENCH=1)
+endif()
+
 project(${CMAKE_PROJECT_NAME})
 message("Build type: " ${CMAKE_BUILD_TYPE})
 

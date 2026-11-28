@@ -79,6 +79,7 @@ foreach ($stub in @(0, 1)) {
     $appExe = Join-Path $out "app_identity_$stub.exe"
     & $gcc -std=c11 -O1 -Wall -Wextra -Werror -pedantic `
         "-DBSP_STUB_MOTION=$stub" -DBSP_BENCH_MIRROR=0 @inc `
+        -DSORT_PICK_X_MIN=0 -DSORT_PICK_X_MAX=1500 -DSORT_PICK_Y_MIN=0 -DSORT_PICK_Y_MAX=1500 `
         "-I$(Join-Path $root 'Bsp\Inc')" `
         (Join-Path $tests 'test_app_identity.c') `
         (Join-Path $root 'App\Src\state_machine.c') `
@@ -87,6 +88,7 @@ foreach ($stub in @(0, 1)) {
         (Join-Path $root 'Comm\Src\tjc_protocol.c') `
         (Join-Path $root 'Comm\Src\screen_client.c') `
         (Join-Path $root 'Comm\Src\protocol.c') `
+        (Join-Path $root 'Comm\Src\vision_client.c') `
         (Join-Path $root 'Comm\Src\link.c') -o $appExe
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $appExe

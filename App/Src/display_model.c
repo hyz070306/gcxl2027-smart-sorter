@@ -43,7 +43,7 @@ void display_model_init(display_item_t *it)
     memset(it, 0, sizeof(*it));
 }
 
-uint8_t display_model_fill(display_item_t *it, const sm_input_t *in, uint16_t index)
+uint8_t display_model_fill(display_item_t *it, const vision_display_t *in, uint16_t index)
 {
     if (it == NULL || in == NULL) return 0;
 
@@ -52,9 +52,8 @@ uint8_t display_model_fill(display_item_t *it, const sm_input_t *in, uint16_t in
     it->total = in->total;
     it->image_id = in->image_id;
 
-    if (display_hex_to_utf8(in->name_hex, it->name, sizeof(it->name)) < 0) {
-        it->name[0] = '\0';
-    }
+    if (memchr(in->name_utf8, '\0', sizeof(in->name_utf8)))
+        memcpy(it->name, in->name_utf8, sizeof(it->name));
 
     it->valid = display_model_check(it, NULL);
     return it->valid;
@@ -70,7 +69,7 @@ uint8_t display_model_check(const display_item_t *it, const char **missing)
         m = "序号";
     } else if (it->total == 0) {
         m = "总数";
-    } else if (it->image_id == 0) {
+    } else if (it->image_id < 2) {
         m = "图片";
     } else if (it->name[0] == '\0') {
         m = "名称";

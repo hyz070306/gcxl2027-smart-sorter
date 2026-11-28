@@ -12,20 +12,20 @@
 
 #include <stdint.h>
 #include "app_config.h"
-#include "state_machine.h"
+#include "comm_types.h"
 
 typedef struct {
     uint16_t index;        /* 序号 = 本件是第几件成功的 */
     uint16_t total;        /* 分拣成功总数量 */
     uint8_t  image_id;     /* 预存图片编号，0 = 无图（不合法） */
-    char     name[33];     /* 最多32字节名称 + NUL，对应64个HEX字符 */
+    char     name[VISION_NAME_CAP];     /* 最多32字节名称 + NUL，对应64个HEX字符 */
     uint8_t  valid;        /* 四项齐全才置 1 */
 } display_item_t;
 
 void display_model_init(display_item_t *it);
 
 /* 从 DISPLAY2 的输入填充模型；返回 1 表示四项齐全可直接上屏 */
-uint8_t display_model_fill(display_item_t *it, const sm_input_t *in,
+uint8_t display_model_fill(display_item_t *it, const vision_display_t *in,
                           uint16_t index);
 
 /* 校验四项是否齐全（缺任一项返回 0，并给出缺哪项） */

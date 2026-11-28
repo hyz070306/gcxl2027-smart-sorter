@@ -29,11 +29,11 @@ int test_display(void)
 
     /* 3) 完整填装：四项齐全 */
     {
-        sm_input_t in;
+        vision_display_t in;
         memset(&in, 0, sizeof(in));
         in.total = 3;
         in.image_id = 2;
-        strcpy(in.name_hex, "E7BAA2E889B2E6ADA3E696B9E4BD9341");
+        strcpy(in.name_utf8, "红色正方体A");
 
         display_item_t it;
         display_model_init(&it);
@@ -54,11 +54,11 @@ int test_display(void)
     /* 4) 缺项必须判为不完整，并指出缺哪项 */
     {
         display_item_t it;
-        sm_input_t in;
+        vision_display_t in;
         memset(&in, 0, sizeof(in));
         in.total = 1;
         in.image_id = 0;                        /* 缺图片 */
-        strcpy(in.name_hex, "41");
+        strcpy(in.name_utf8, "A");
 
         display_model_init(&it);
         CHECK_EQ(display_model_fill(&it, &in, 1), 0);
@@ -71,11 +71,11 @@ int test_display(void)
     /* 5) 序号为 0 也要判不合法（序号从 1 开始） */
     {
         display_item_t it;
-        sm_input_t in;
+        vision_display_t in;
         memset(&in, 0, sizeof(in));
         in.total = 1;
-        in.image_id = 1;
-        strcpy(in.name_hex, "41");
+        in.image_id = 2;
+        strcpy(in.name_utf8, "A");
 
         display_model_init(&it);
         CHECK_EQ(display_model_fill(&it, &in, 0), 0);

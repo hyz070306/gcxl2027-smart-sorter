@@ -7,7 +7,11 @@
 static uint32_t clock_ms;
 static uint8_t start_button, motion_done, drop_level;
 static unsigned picks, drops, aborts, done_frames, shown_frames, checks;
-static uint16_t remote_seq;
+static uint16_t remote_seq, request_seq;
+static unsigned scan_frames, release_frames;
+static msg_id_t request_type;
+static char last_tx[PROTO_LINE_MAX];
+static char expected_name[VISION_NAME_CAP];
 static char rx[4096];
 static size_t rx_len, rx_pos;
 struct bsp_uart_s { int unused; };
@@ -28,12 +32,14 @@ bsp_uart_t *bsp_uart_screen(void) { return &screen_uart; }
 int bsp_uart_write(bsp_uart_t *u, const uint8_t *buf, uint16_t len)
 {
     if (u == &screen_uart) {
-        static const char *const commands[] = {
-            "tName.txt=\"DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\"",
-            "nIndex.val=1", "nTotal.val=1", "pItem.pic=2"
-        };
-        const char *cmd = screen_commands == 4 ? "tName.txt=\"C\"" :
-                          commands[screen_commands % 4];
+        char cmd[64];
+        unsigned index = 1u + screen_commands / 4u;
+        switch (screen_commands % 4u) {
+        case 0: snprintf(cmd, sizeof(cmd), "tName.txt=\"%s\"", expected_name); break;
+        case 1: snprintf(cmd, sizeof(cmd), "nIndex.val=%u", index); break;
+        case 2: snprintf(cmd, sizeof(cmd), "nTotal.val=%u", index); break;
+        default: strcpy(cmd, "pItem.pic=2"); break;
+        }
         size_t n = strlen(cmd);
         EXPECT(len == n + 3 && memcmp(buf, cmd, n) == 0);
         EXPECT(memcmp(buf + n, "\xff\xff\xff", 3) == 0);
@@ -43,8 +49,23 @@ int bsp_uart_write(bsp_uart_t *u, const uint8_t *buf, uint16_t len)
     char line[PROTO_LINE_MAX]; proto_frame_t fr;
     EXPECT(len < sizeof(line));
     memcpy(line, buf, len); line[len] = '\0';
+    memcpy(last_tx, line, len + 1u);
     EXPECT(proto_parse(line, &fr) == PROTO_OK);
-    if (fr.id == MSG_DONE) { ++done_frames; EXPECT(!strcmp(fr.f[2], "3")); }
+    request_seq = fr.seq;
+    request_type = fr.id;
+    if (fr.id == MSG_SCAN) {
+        ++scan_frames;
+        EXPECT(strcmp(fr.f[2], "2500") == 0);
+    }
+    if (fr.id == MSG_DONE) {
+        if (!strcmp(fr.f[3], "OK")) {
+            ++done_frames;
+            EXPECT(atoi(fr.f[2]) == g_sm.box);
+        } else {
+            ++release_frames;
+            EXPECT(!strcmp(fr.f[2], "0") && !strcmp(fr.f[3], "FAIL"));
+        }
+    }
     if (fr.id == MSG_SHOWN) ++shown_frames;
     return 0;
 }
@@ -83,7 +104,7 @@ void bsp_motion_home(void) { motion_done = 0; }
 void bsp_motion_goto(int16_t x, int16_t y)
 { (void)x; (void)y; ++picks; motion_done = 0; }
 void bsp_motion_drop_to_box(uint8_t box)
-{ EXPECT(box == 3); ++drops; motion_done = 0; }
+{ EXPECT(box == g_sm.box); ++drops; motion_done = 0; }
 void bsp_motion_abort(void) { ++aborts; motion_done = 0; }
 void bsp_motion_tick(uint32_t now) { (void)now; }
 uint8_t bsp_motion_done(void) { return motion_done; }
@@ -104,48 +125,95 @@ static void send_frame(const char *type, const char *const *f, uint8_t nf)
 }
 static void result(const char *job, const char *oid, const char *box, const char *x)
 {
-    const char *f[] = {job, oid, "OK", box, "C", x, "200", "0", "950"};
+    char mark[] = {(char)('A' + atoi(box) - 1), 0};
+    const char *f[] = {job, oid, "OK", box, mark, x, "200", "0", "950"};
     send_frame("RESULT2", f, 9);
 }
 static void display(const char *oid, const char *box, const char *total,
                     const char *name)
 {
     const char *f[] = {"1", oid, box, "2", total, name};
+    EXPECT(display_hex_to_utf8(name, expected_name, sizeof(expected_name)) > 0);
     send_frame("DISPLAY2", f, 6);
+}
+static void ack(uint16_t request, const char *tag)
+{
+    char seq[8];
+    snprintf(seq, sizeof(seq), "%u", (unsigned)request);
+    const char *fields[] = {seq, tag};
+    send_frame("ACK", fields, 2);
+}
+static void reject(const char *oid, const char *status)
+{
+    const char *fields[] = {"1", oid, status, "0", "-", "0", "0", "0", "0"};
+    send_frame("RESULT2", fields, 9);
+}
+static void retry(uint32_t delay)
+{
+    char original[PROTO_LINE_MAX];
+    strcpy(original, last_tx);
+    clock_ms += delay;
+    poll();
+    EXPECT(strcmp(original, last_tx) == 0);
 }
 static void begin(void)
 {
     clock_ms = 0; picks = drops = aborts = done_frames = shown_frames = 0;
+    scan_frames = release_frames = 0;
     rx_len = rx_pos = 0; remote_seq = 100; start_button = 0;
     screen_rx_length = 0; screen_commands = 0;
     motion_done = 0; drop_level = 1; app_init();
     poll(); EXPECT(g_sm.st == SM_HOME);
-    motion_done = 1; poll(); EXPECT(g_sm.st == SM_READY);
+    motion_done = 1; poll(); EXPECT(g_sm.st == SM_WAIT_VISION);
+    EXPECT(request_type == MSG_SYNC);
+    start_button = 1; poll(); EXPECT(g_sm.st == SM_WAIT_VISION);
+    const char *hello[] = {"SORT2", SORT2_VERSION};
+    send_frame("HELLO", hello, 2);
+    ack(request_seq, "SYNC");
+    EXPECT(g_sm.st == SM_READY);
     uint32_t touched = g_sm.last_act_ms;
     poll(); EXPECT(g_sm.last_act_ms == touched); /* Done level consumed once. */
-    start_button = 1; poll(); poll(); EXPECT(g_sm.st == SM_WAIT_RESULT);
+    start_button = 1; poll(); poll();
+    EXPECT(g_sm.st == SM_BEGIN && request_type == MSG_BEGIN && scan_frames == 0);
+    ack((uint16_t)(request_seq + 1u), "BEGIN");
+    EXPECT(g_sm.st == SM_BEGIN && scan_frames == 0);
+    ack(request_seq, "BEGIN");
+    EXPECT(g_sm.st == SM_WAIT_RESULT && request_type == MSG_SCAN);
 }
-static void place(void)
+static void place_item(const char *oid, const char *box)
 {
-    result("1", "1", "3", "100");
-    EXPECT(g_sm.st == SM_PICK && picks == 1);
-    EXPECT(g_motion.job == 1 && g_motion.oid == 1 && g_motion.phase == SM_PICK);
+    result("1", oid, box, "100");
+    EXPECT(g_sm.st == SM_PICK);
+    EXPECT(g_motion.job == 1 && g_motion.oid == atoi(oid) && g_motion.phase == SM_PICK);
     motion_done = 1; poll(); EXPECT(g_sm.st == SM_PLACE);
-    poll(); EXPECT(drops == 1 && g_drop.job == 1 && g_drop.oid == 1);
+    poll(); EXPECT(g_drop.job == 1 && g_drop.oid == atoi(oid));
     motion_done = 1; poll(); EXPECT(g_sm.st == SM_VERIFY);
 }
+static void place(void) { place_item("1", "3"); }
+
+static void confirm_drop(void)
+{
+#if !BSP_STUB_MOTION
+    drop_level = 0; poll();
+    drop_level = 1; poll();
+#endif
+    poll();
+    EXPECT(g_sm.st == SM_DISPLAY);
+}
+
 int main(void)
 {
     begin();
+    uint32_t rejected_before = g_vision.rejected_frames;
     result("1", "2", "3", "100");
     result("2", "1", "3", "100");
     result("invalid", "1", "3", "100");
-    result("1", "1", "259", "100"); /* Must not wrap to box 3. */
-    result("1", "1", "3", "invalid");
     EXPECT(g_sm.st == SM_WAIT_RESULT && picks == 0 && g_sm.bm.feat_used == 0);
-    EXPECT(g_sm.rejected_events == 5);
+    EXPECT(g_vision.rejected_frames == rejected_before + 3);
     const char *err[] = {"60000", "OLD_ERROR"};
     send_frame("ERROR", err, 2); EXPECT(g_sm.st == SM_WAIT_RESULT);
+    retry(3500);
+    EXPECT(scan_frames == 2 && g_sm.oid == 1);
     place();
 #if !BSP_STUB_MOTION
     /* A stuck high from the previous drop is not evidence for this item. */
@@ -159,6 +227,8 @@ int main(void)
     poll(); EXPECT(g_sm.st == SM_DISPLAY && done_frames == 1);
     EXPECT(g_sm.placed == 1 && g_sm.success == 0 && boxmap_count(&g_sm.bm, 3) == 1);
     poll(); poll(); EXPECT(done_frames == 1);
+    retry(1500);
+    EXPECT(done_frames == 2 && g_sm.placed == 1 && drops == 1);
     display("2", "3", "1", "43"); EXPECT(g_sm.st == SM_DISPLAY);
     char name[65]; memset(name, '4', 64); name[64] = '\0';
     /* A startup frame and an old ACK queued before the first TX are discarded. */
@@ -168,20 +238,83 @@ int main(void)
     display("1", "3", "1", name);
     EXPECT(strlen(g_disp.name) == 32 && g_disp.total == 1);
     EXPECT(g_sm.st == SM_SHOW && screen_commands == 1);
-    static const uint8_t ack[] = {1, 255, 255, 255};
-    screen_reply(ack, 2);
+    static const uint8_t ack_bytes[] = {1, 255, 255, 255};
+    screen_reply(ack_bytes, 2);
     EXPECT(g_sm.st == SM_SHOW && screen_commands == 1);
-    screen_reply(ack + 2, 2);
+    screen_reply(ack_bytes + 2, 2);
     EXPECT(g_sm.st == SM_SHOW && screen_commands == 2);
-    screen_reply(ack, sizeof(ack));
-    screen_reply(ack, sizeof(ack));
+    screen_reply(ack_bytes, sizeof(ack_bytes));
+    screen_reply(ack_bytes, sizeof(ack_bytes));
     EXPECT(g_sm.st == SM_SHOW && screen_commands == 4 && g_sm.success == 0);
-    screen_reply(ack, sizeof(ack));
-    EXPECT(g_sm.st == SM_NEXT && screen_commands == 4);
-    poll(); poll(); EXPECT(g_sm.st == SM_WAIT_RESULT && g_sm.oid == 2);
+    screen_reply(ack_bytes, sizeof(ack_bytes));
+    EXPECT(g_sm.st == SM_SHOWN && screen_commands == 4 && shown_frames == 0);
+    poll(); EXPECT(shown_frames == 1);
+    const char *idle[] = {"IDLE"};
+    send_frame("READY", idle, 1);
+    ack((uint16_t)(request_seq - 1u), "SHOWN");
+    EXPECT(g_sm.st == SM_SHOWN && g_sm.success == 0 && scan_frames == 2);
+    retry(1200);
+    EXPECT(shown_frames == 2);
+    ack(request_seq, "SHOWN");
+    poll(); EXPECT(g_sm.st == SM_WAIT_RESULT && g_sm.oid == 2);
     result("1", "1", "2", "100");
     EXPECT(g_sm.st == SM_WAIT_RESULT && g_sm.box == 0 && picks == 1);
     EXPECT(boxmap_box_of(&g_sm.bm, 2) == 3 && g_sm.placed == 1);
+
+    reject("2", "LOW_CONF");
+    EXPECT(g_sm.st == SM_RELEASE && release_frames == 1);
+    ack((uint16_t)(request_seq - 1u), "RELEASED");
+    EXPECT(g_sm.st == SM_RELEASE && g_sm.oid == 2);
+    retry(1500);
+    EXPECT(release_frames == 2);
+    ack(request_seq, "RELEASED");
+    EXPECT(g_sm.oid == 3 && g_sm.st == SM_WAIT_RESULT && g_sm.placed == 1);
+    place_item("3", "3"); confirm_drop();
+    display("3", "3", "2", "43");
+    for (unsigned i = 0; i < 4; ++i) screen_reply(ack_bytes, sizeof(ack_bytes));
+    poll(); ack(request_seq, "SHOWN");
+    EXPECT(g_sm.success == 2 && g_sm.placed == 2 && picks == 2 && drops == 2);
+
+    begin();
+    for (unsigned n = 1; n <= SORT2_ROUND_ITEMS; ++n) {
+        char oid[8], box[8];
+        snprintf(oid, sizeof(oid), "%u", n);
+        snprintf(box, sizeof(box), "%u", 1u + (n - 1u) / 4u);
+        place_item(oid, box);
+        confirm_drop();
+        display(oid, box, oid, "43");
+        for (unsigned i = 0; i < 4; ++i) screen_reply(ack_bytes, sizeof(ack_bytes));
+        poll(); ack(request_seq, "SHOWN");
+        poll();
+    }
+    EXPECT(g_sm.st == SM_DONE && scan_frames == 12 && g_sm.placed == 12 &&
+           g_sm.success == 12 && picks == 12 && drops == 12 && screen_commands == 48);
+    for (uint8_t box = 1; box <= 3; ++box) EXPECT(boxmap_count(&g_sm.bm, box) == 4);
+    poll(); EXPECT(scan_frames == 12);
+
+    begin(); place(); confirm_drop();
+    const char *reboot[] = {"SORT2", SORT2_VERSION};
+    send_frame("HELLO", reboot, 2);
+    EXPECT(g_sm.st == SM_FAULT && g_sm.placed == 1 && drops == 1);
+    display("1", "3", "1", "43");
+    EXPECT(screen_commands == 0 && aborts == 1 && scan_frames == 1);
+
+    begin(); reject("1", "NO_OBJECT");
+    EXPECT(g_sm.st == SM_RELEASE);
+    ack(request_seq, "RELEASED");
+    EXPECT(g_sm.st == SM_FAULT && g_sm.placed == 0 && scan_frames == 1);
+
+    begin(); reject("1", "ROUND_COMPLETE");
+    EXPECT(g_sm.st == SM_FAULT && g_sm.err == SM_ERR_COUNT && release_frames == 0);
+
+    begin(); result("1", "1", "259", "100");
+    EXPECT(g_sm.st == SM_FAULT && picks == 0);
+#if !BSP_STUB_MOTION
+    begin(); result("1", "1", "3", "2000");
+    EXPECT(g_sm.st == SM_RELEASE && picks == 0);
+    ack(request_seq, "RELEASED");
+    EXPECT(g_sm.st == SM_FAULT && g_sm.vision_status == VS_OUT_OF_RANGE);
+#endif
 
     for (unsigned bad = 0; bad < 2; ++bad) {
         begin(); place();
@@ -211,7 +344,7 @@ int main(void)
             screen_reply(bad_reply, sizeof(bad_reply));
         }
         EXPECT(g_sm.st == SM_FAULT && g_sm.err == SM_ERR_SHOW);
-        screen_reply(ack, sizeof(ack));
+        screen_reply(ack_bytes, sizeof(ack_bytes));
         EXPECT(screen_commands == 1 && aborts == 1 && drops == 1);
         EXPECT(g_sm.placed == 1 && g_sm.success == 0 && g_sm.oid == 1);
     }

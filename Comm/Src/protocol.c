@@ -62,6 +62,9 @@ msg_id_t proto_msg_id(const char *type)
     if (strcmp(type, "VIEW") == 0)     return MSG_VIEW;
     if (strcmp(type, "DONE") == 0)     return MSG_DONE;
     if (strcmp(type, "SHOWN") == 0)    return MSG_SHOWN;
+    if (strcmp(type, "SYNC") == 0)     return MSG_SYNC;
+    if (strcmp(type, "STATE") == 0)    return MSG_STATE;
+    if (strcmp(type, "STATE2") == 0)   return MSG_STATE2;
     return MSG_UNKNOWN;
 }
 

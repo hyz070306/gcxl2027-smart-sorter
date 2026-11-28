@@ -44,6 +44,13 @@ static void reply(const char *type, const char *const *fields, uint8_t count)
 }
 static void ready(void)
 {
+    if (v.state == 1u) { /* BOOT_WAIT fixture: SYNC replies HELLO then READY. */
+        const char *hello[]={"SORT2","2.2.2"}; reply("HELLO",hello,2);
+        const char *idle[]={"IDLE"}; reply("READY",idle,1);
+        char seq[8]; snprintf(seq,sizeof(seq),"%u",(unsigned)v.pending_seq);
+        const char *sync[]={seq,"SYNC"}; reply("ACK",sync,2);
+        return;
+    }
     const char *f[]={"IDLE"}; reply("READY",f,1);
 }
 static void take(vision_evt_t expected)
@@ -87,7 +94,7 @@ static void result(uint16_t oid, const char *status, const char *box,
 static void display(uint16_t oid, const char *total, const char *name)
 {
     char o[8]; snprintf(o,sizeof(o),"%u",(unsigned)oid);
-    const char *f[]={"1",o,"1","1",total,name};
+    const char *f[]={"1",o,"1","2",total,name};
     reply("DISPLAY2",f,6);
 }
 static void stored(uint16_t oid)
@@ -115,7 +122,11 @@ int test_vision_client(void)
         CHECK(strcmp(event.display.name_utf8,"红色正方体A")==0);
         CHECK_EQ(vision_scan(&v,1,3,13000,clock_ms),0);
         CHECK_EQ(vision_shown(&v,1,oid,clock_ms),1);
-        ready(); take(VISION_EVT_SHOWN_READY);
+        ready();
+        CHECK_EQ(vision_poll(&v,clock_ms,&event),0);
+        ack_seq((uint16_t)(last_seq()-1u),"SHOWN");
+        CHECK_EQ(vision_poll(&v,clock_ms,&event),0);
+        ack_seq(last_seq(),"SHOWN"); take(VISION_EVT_SHOWN_ACK);
     }
 
     /* BEGIN must wait for both readiness and the matching ACK request SEQ. */
@@ -163,27 +174,24 @@ int test_vision_client(void)
     begun(); scan(1); result(1,"OK","1","A","-32768","950");
     take(VISION_EVT_RESULT); CHECK_EQ(event.result.x10,-32768);
 
-    /* NEED_VIEW cannot launch a new SCAN; final box comes from VIEW reply. */
+    /* VIEW is disabled in 2.2.2; a held legacy candidate still needs release. */
     begun(); scan(1); result(1,"NEED_VIEW","0","-","100","950");
     take(VISION_EVT_RESULT);
     CHECK_EQ(vision_scan(&v,1,2,13000,0),0);
     CHECK_EQ(vision_view(&v,1,2,0),0);
-    CHECK_EQ(vision_view(&v,1,1,0),1);
-    result(1,"OK","3","C","100","950"); take(VISION_EVT_RESULT);
-    CHECK_EQ(event.result.box,3);
-    CHECK_EQ(vision_done(&v,1,1,1,1,0),0);
-    CHECK_EQ(vision_done(&v,1,1,3,1,0),1);
+    CHECK_EQ(vision_view(&v,1,1,0),0);
+    CHECK_EQ(vision_done(&v,1,1,0,0,0),1);
+    ack_seq(last_seq(),"RELEASED"); take(VISION_EVT_RELEASED);
 
     /* A failed VIEW still holds the physical object: do not enable SCAN. */
     begun(); scan(1); result(1,"NEED_VIEW","0","-","100","950");
-    take(VISION_EVT_RESULT); CHECK_EQ(vision_view(&v,1,1,0),1);
-    result(1,"LOW_CONF","0","-","100","400"); take(VISION_EVT_RESULT);
+    take(VISION_EVT_RESULT); CHECK_EQ(vision_view(&v,1,1,0),0);
     CHECK_EQ(vision_scan(&v,1,2,13000,0),0);
     CHECK_EQ(vision_abort(&v,0),1);
 
     /* DONE,FAIL releases one item and preserves successful count/job. */
     begun(); stored(1); display(1,"1",name); take(VISION_EVT_DISPLAY);
-    CHECK_EQ(vision_shown(&v,1,1,0),1); ready(); take(VISION_EVT_SHOWN_READY);
+    CHECK_EQ(vision_shown(&v,1,1,0),1); ack_seq(last_seq(),"SHOWN"); take(VISION_EVT_SHOWN_ACK);
     scan(2); result(2,"OK","1","A","100","950"); take(VISION_EVT_RESULT);
     CHECK_EQ(vision_done(&v,1,2,1,0,0),1);
     ack_seq(last_seq(),"ABORTED"); CHECK_EQ(vision_poll(&v,0,&event),0);
@@ -201,7 +209,7 @@ int test_vision_client(void)
     strcpy(original,strrchr(io.tx,'@')); before=io.len;
     clock_ms+=1200; CHECK_EQ(vision_poll(&v,clock_ms,&event),0);
     CHECK(strcmp(io.tx+before,original)==0);
-    ready(); take(VISION_EVT_SHOWN_READY);
+    ack_seq(last_seq(),"SHOWN"); take(VISION_EVT_SHOWN_ACK);
 
     /* Duplicate accepted RESULT/DISPLAY only produce a single event. */
     begun(); scan(1); uint16_t duplicate_seq=remote_seq;
@@ -211,14 +219,14 @@ int test_vision_client(void)
     CHECK_EQ(vision_poll(&v,0,&event),0);
     CHECK_EQ(v.link.rx_dup,1);
     CHECK_EQ(vision_done(&v,1,1,1,1,0),1);
-    const char *disp[]={"1","1","1","1","1",name};
+    const char *disp[]={"1","1","1","2","1",name};
     duplicate_seq=remote_seq++;
     reply_seq('M',duplicate_seq,"DISPLAY2",disp,6);
     reply_seq('M',duplicate_seq,"DISPLAY2",disp,6);
     take(VISION_EVT_DISPLAY); CHECK_EQ(vision_poll(&v,0,&event),0);
 
     /* HELLO using an old RX SEQ still reports reboot ahead of queued success. */
-    const char *hello[]={"SORT2","2.0.0"};
+    const char *hello[]={"SORT2","2.2.2"};
     reply_seq('M',duplicate_seq,"HELLO",hello,2);
     error_is(VE_RESTARTED);
     CHECK_EQ(vision_begin(&v,2,0),0);
@@ -244,7 +252,8 @@ int test_vision_client(void)
     /* Transport failure and boot without READY do not unlock commands. */
     fresh(); io.reject=1; CHECK_EQ(vision_boot(&v,0),0); error_is(VE_TX_FAIL);
     fresh(); CHECK_EQ(vision_boot(&v,0),1);
-    clock_ms=10000; error_is(VE_TIMEOUT);
+    clock_ms=10000; CHECK_EQ(vision_poll(&v,clock_ms,&event),0);
+    clock_ms=11200; error_is(VE_TIMEOUT);
 
     /* A wrong/oversized SEQ field is rejected, not truncated to four digits. */
     char badhead[]="V1,M,00001,READY,IDLE";
@@ -314,5 +323,58 @@ int test_vision_client(void)
     const char *longfields[]={"1","1","1","1","1",longname};
     CHECK(proto_build(raw,sizeof(raw),'M',44,"DISPLAY2",longfields,6)>0);
     CHECK_EQ(proto_parse(raw,&frame),PROTO_ERR_OVERFLOW);
+
+    /* 2.2.2: no standalone READY, no old version or unapproved bench identity. */
+    fresh(); CHECK_EQ(vision_boot(&v,0),1);
+    CHECK(strstr(io.tx,",SYNC*") != NULL);
+    const char *idle[]={"IDLE"}; reply("READY",idle,1);
+    CHECK_EQ(vision_poll(&v,0,&event),0);
+    const char *oldhello[]={"SORT2","2.2.1"}; reply("HELLO",oldhello,2);
+    error_is(VE_PROTOCOL);
+    fresh(); CHECK_EQ(vision_boot(&v,0),1);
+    const char *benchhello[]={"SORT2-BENCH","2.2.2"}; reply("HELLO",benchhello,2);
+#if VISION_ALLOW_BENCH
+    reply("READY",idle,1); ack_seq(last_seq(),"SYNC"); take(VISION_EVT_READY);
+#else
+    error_is(VE_PROTOCOL);
+#endif
+    /* Unsolicited boot frames do not release the outstanding SYNC request. */
+    fresh(); CHECK_EQ(vision_boot(&v,0),1);
+    const char *newhello[]={"SORT2","2.2.2"}; reply("HELLO",newhello,2);
+    reply("READY",idle,1); CHECK_EQ(vision_poll(&v,0,&event),0);
+    ack_seq((uint16_t)(last_seq()+1u),"SYNC"); CHECK_EQ(vision_poll(&v,0,&event),0);
+    ack_seq(last_seq(),"SYNC"); take(VISION_EVT_READY);
+    CHECK_EQ(vision_begin(&v,1,0),1);
+
+    /* Every top-view rejection can be explicitly released; transport retries
+     * keep the same bytes and do not enable a new scan before its ACK. */
+    const char *rejects[]={"LOW_CONF","NO_OBJECT","CONFLICT","BOX_FULL",
+        "UNCALIBRATED","OUT_OF_RANGE","NO_SAFE_PICK","SCAN_TIMEOUT",
+        "SEG_MODEL_REQUIRED","CLASS_ROUTES_REQUIRED","PICK_SETUP_REQUIRED",
+        "BACKGROUND_REQUIRED","BAD_SEG_MASK","BAD_SEG_INPUT_FORMAT",
+        "BAD_CALIBRATION","BAD_FRAME"};
+    for (unsigned i=0; i<sizeof(rejects)/sizeof(rejects[0]); ++i) {
+        begun(); scan(1); result(1,rejects[i],"0","-","0","0");
+        take(VISION_EVT_RESULT);
+        CHECK_EQ(vision_scan(&v,1,2,13000,0),0);
+        CHECK_EQ(vision_done(&v,1,1,1,0,0),0);
+        CHECK_EQ(vision_done(&v,1,1,0,0,0),1);
+        request=last_seq(); before=io.len; strcpy(original,strrchr(io.tx,'@'));
+        clock_ms=1500; CHECK_EQ(vision_poll(&v,clock_ms,&event),0);
+        CHECK(strcmp(io.tx+before,original)==0);
+        ack_seq((uint16_t)(request-1u),"RELEASED");
+        CHECK_EQ(vision_poll(&v,clock_ms,&event),0);
+        ack_seq(request,"RELEASED"); take(VISION_EVT_RELEASED);
+        CHECK_EQ(v.total,0);
+        CHECK_EQ(vision_scan(&v,1,1,15000,clock_ms),0);
+        CHECK_EQ(vision_scan(&v,1,2,15000,clock_ms),1);
+    }
+    /* A fully used request space is latched, including across local reset. */
+    begun(); v.link.next_seq=65535u; scan(1);
+    CHECK_EQ(last_seq(),65535u); CHECK_EQ(v.link.next_seq,0);
+    result(1,"LOW_CONF","0","-","0","0"); take(VISION_EVT_RESULT);
+    CHECK_EQ(vision_done(&v,1,1,0,0,0),0); error_is(VE_TX_FAIL);
+    vision_client_reset(&v); CHECK_EQ(v.link.next_seq,0);
+    CHECK_EQ(vision_boot(&v,0),0); error_is(VE_TX_FAIL);
     return 0;
 }

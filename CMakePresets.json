@@ -14,7 +14,15 @@
             "name": "Debug",
             "inherits": "default",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug"
+                "CMAKE_BUILD_TYPE": "Debug",
+                "SORT2_BENCH": "OFF"
+            }
+        },
+        {
+            "name": "Debug-VisionBench",
+            "inherits": "Debug",
+            "cacheVariables": {
+                "SORT2_BENCH": "ON"
             }
         },
         {
@@ -29,6 +37,10 @@
         {
             "name": "Debug",
             "configurePreset": "Debug"
+        },
+        {
+            "name": "Debug-VisionBench",
+            "configurePreset": "Debug-VisionBench"
         },
         {
             "name": "Release",

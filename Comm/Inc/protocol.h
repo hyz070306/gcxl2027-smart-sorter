@@ -38,7 +38,10 @@ typedef enum {
     MSG_SCAN,
     MSG_VIEW,
     MSG_DONE,
-    MSG_SHOWN
+    MSG_SHOWN,
+    MSG_SYNC,
+    MSG_STATE,
+    MSG_STATE2
 } msg_id_t;
 
 typedef struct {
