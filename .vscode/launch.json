@@ -17,6 +17,20 @@
                     "imageFileName": "${command:st-stm32-ide-debug-launch.get-projects-binary-from-context1}"
                 }
             ]
+        },
+        {
+            "type": "stlinkgdbtarget",
+            "request": "launch",
+            "name": "F407 · 烧录真屏台架（Debug-VisionBench）",
+            "cwd": "${workspaceFolder}",
+            "preBuild": "",
+            "runEntry": "main",
+            "imagesAndSymbols": [
+                {
+                    "imageFileName": "${workspaceFolder}/build/Debug-VisionBench/SmartSorter_F407.elf",
+                    "symbolFileName": "${workspaceFolder}/build/Debug-VisionBench/SmartSorter_F407.elf"
+                }
+            ]
         }
     ]
 }
